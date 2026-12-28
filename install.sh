@@ -13,10 +13,10 @@ case "$ARCH" in
   *) echo "Unsupported arch: $ARCH" >&2; exit 1 ;;
 esac
 
-# Prefer building from local checkout when run inside repo, else download release binary.
-if [ -f "go.mod" ] && grep -q "RunnerKit" go.mod && command -v go >/dev/null 2>&1; then
+if [ -f "Cargo.toml" ] && grep -q 'name = "runnerkit"' Cargo.toml && command -v cargo >/dev/null 2>&1; then
   echo "Building runnerkit from source..."
-  CGO_ENABLED=0 go build -ldflags "-s -w" -o "$INSTALL_DIR/runnerkit" ./cmd/runnerkit
+  cargo build --release
+  cp target/release/runnerkit "$INSTALL_DIR/runnerkit"
 else
   ASSET="runnerkit-${OS}-${ARCH}"
   URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"

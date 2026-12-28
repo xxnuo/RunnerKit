@@ -1,6 +1,6 @@
 # RunnerKit
 
-Cross-OS, zero-dependency Go toolkit for self-hosting **ephemeral GitHub Actions runners with persistent caching**, automatic **multi-repository JIT dispatch** across your personal account and organizations, and one-command clean uninstallation.
+Cross-OS Rust toolkit for self-hosting **ephemeral GitHub Actions runners with persistent caching**, automatic **multi-repository JIT dispatch** across your personal account and organizations, and one-command clean uninstallation. Cross-compiled effortlessly with `cargo-zigbuild`.
 
 ## Why RunnerKit
 
@@ -16,7 +16,7 @@ Cross-OS, zero-dependency Go toolkit for self-hosting **ephemeral GitHub Actions
 | Linux x64 / arm64 | `docker` | Ephemeral `--rm` container per job | `systemd --user` |
 | macOS arm64 (Linux arm64 via OrbStack) | `docker` (`--orbstack`) | Ephemeral `--rm` arm64 container per job | `launchd` (`LaunchAgent`) |
 | macOS arm64 | `tart` | Fresh APFS-cloned Tart VM per job + shared cache | `launchd` (`LaunchAgent`) |
-| Windows x64 / arm64 | `local` | Wiped per-job work/temp dir + persistent cache | Windows Scheduled Task |
+| Windows x64 / arm64 | `local` | Wiped per-job work/temp dir + persistent cache | Windows Scheduled Task (S4U) |
 
 ## Quick Start
 
@@ -24,19 +24,16 @@ Cross-OS, zero-dependency Go toolkit for self-hosting **ephemeral GitHub Actions
 
 Run `gh auth login` on the host (recommended; RunnerKit reads tokens dynamically without writing plaintext secrets), or pass `--token-file` / `RUNNERKIT_TOKEN`.
 
-### 2. Build / Install
+### 2. Build / Cross-Compile
 
 ```bash
-# Linux / macOS
+# Native install
 ./install.sh
 
-# Or cross-compile all 6 platform binaries from anywhere
-make build-all
-```
-
-```powershell
-# Windows
-.\install.ps1
+# Cross-compile Linux (amd64/arm64) + Windows (amd64) + macOS (arm64/amd64) via cargo-zigbuild
+make build-linux
+make build-windows
+make build-macos
 ```
 
 ### 3. One-Command Setup

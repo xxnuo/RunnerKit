@@ -7,10 +7,10 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
 $Dest = Join-Path $InstallDir 'runnerkit.exe'
 
-if ((Test-Path 'go.mod') -and (Get-Command go -ErrorAction SilentlyContinue)) {
+if ((Test-Path 'Cargo.toml') -and (Get-Command cargo -ErrorAction SilentlyContinue)) {
   Write-Output "Building runnerkit.exe from source..."
-  $env:CGO_ENABLED = '0'
-  go build -ldflags "-s -w" -o $Dest ./cmd/runnerkit
+  cargo build --release
+  Copy-Item -Force target\release\runnerkit.exe $Dest
 } else {
   $Url = "https://github.com/$Repo/releases/latest/download/runnerkit-windows-$Arch.exe"
   Write-Output "Downloading $Url..."

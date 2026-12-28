@@ -1,23 +1,36 @@
-.PHONY: test build build-all clean
+.PHONY: test build build-linux build-windows build-macos build-all clean
 
 BINARY := runnerkit
 DIST := dist
-LDFLAGS := -s -w
 
 test:
-	go test -v ./...
+	cargo test
 
 build:
-	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(DIST)/$(BINARY) ./cmd/runnerkit
-
-build-all:
+	cargo build --release
 	@mkdir -p $(DIST)
-	CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(DIST)/$(BINARY)-linux-amd64 ./cmd/runnerkit
-	CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o $(DIST)/$(BINARY)-linux-arm64 ./cmd/runnerkit
-	CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o $(DIST)/$(BINARY)-darwin-arm64 ./cmd/runnerkit
-	CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(DIST)/$(BINARY)-darwin-amd64 ./cmd/runnerkit
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(DIST)/$(BINARY)-windows-amd64.exe ./cmd/runnerkit
-	CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o $(DIST)/$(BINARY)-windows-arm64.exe ./cmd/runnerkit
+	cp target/release/$(BINARY) $(DIST)/$(BINARY)
+
+build-linux:
+	@mkdir -p $(DIST)
+	cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.17
+	cp target/x86_64-unknown-linux-gnu/release/$(BINARY) $(DIST)/$(BINARY)-linux-amd64
+	cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.17
+	cp target/aarch64-unknown-linux-gnu/release/$(BINARY) $(DIST)/$(BINARY)-linux-arm64
+
+build-windows:
+	@mkdir -p $(DIST)
+	cargo zigbuild --release --target x86_64-pc-windows-gnu
+	cp target/x86_64-pc-windows-gnu/release/$(BINARY).exe $(DIST)/$(BINARY)-windows-amd64.exe
+
+build-macos:
+	@mkdir -p $(DIST)
+	cargo zigbuild --release --target aarch64-apple-darwin
+	cp target/aarch64-apple-darwin/release/$(BINARY) $(DIST)/$(BINARY)-darwin-arm64
+	cargo zigbuild --release --target x86_64-apple-darwin
+	cp target/x86_64-apple-darwin/release/$(BINARY) $(DIST)/$(BINARY)-darwin-amd64
+
+build-all: build-linux build-windows build-macos
 
 clean:
-	rm -rf $(DIST)
+	rm -rf $(DIST) target
