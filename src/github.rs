@@ -1,35 +1,38 @@
-use crate::config::{AuthConfig, ScopeConfig, ScopeMode};
+use crate::config::{GitHubConfig, ScopeMode};
 use anyhow::{anyhow, bail, Context, Result};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, USER_AGENT,
 };
 use reqwest::{Client, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueuedJob {
     pub id: u64,
-    #[allow(dead_code)]
+    #[serde(default)]
     pub run_id: u64,
     pub repo: String,
     pub name: String,
     pub labels: Vec<String>,
-    #[allow(dead_code)]
+    #[serde(default)]
     pub html_url: String,
 }
 
-pub async fn resolve_token(auth: &AuthConfig) -> Result<String> {
+pub async fn resolve_token(cfg: &GitHubConfig) -> Result<String> {
     if let Ok(t) = std::env::var("RUNNERKIT_TOKEN") {
         let t = t.trim().to_string();
         if !t.is_empty() {
             return Ok(t);
         }
     }
-    if let Some(env_name) = &auth.token_env {
+    if let Some(env_name) = &cfg.token_env {
         if let Ok(t) = std::env::var(env_name) {
             let t = t.trim().to_string();
             if !t.is_empty() {
@@ -37,7 +40,7 @@ pub async fn resolve_token(auth: &AuthConfig) -> Result<String> {
             }
         }
     }
-    if let Some(path) = &auth.token_file {
+    if let Some(path) = &cfg.token_file {
         if path.exists() {
             let t = tokio::fs::read_to_string(path)
                 .await
@@ -48,7 +51,7 @@ pub async fn resolve_token(auth: &AuthConfig) -> Result<String> {
             }
         }
     }
-    if auth.gh_cli {
+    if cfg.gh_cli {
         if let Some(gh_token) = try_gh_auth_token().await {
             return Ok(gh_token);
         }
@@ -61,7 +64,9 @@ pub async fn resolve_token(auth: &AuthConfig) -> Result<String> {
             }
         }
     }
-    bail!("no GitHub token found: login with `gh auth login`, set RUNNERKIT_TOKEN / GITHUB_TOKEN, or set auth.token_file")
+    bail!(
+        "no GitHub token found: login with `gh auth login`, set RUNNERKIT_TOKEN / GITHUB_TOKEN, or configure github.token_file"
+    )
 }
 
 async fn try_gh_auth_token() -> Option<String> {
@@ -86,35 +91,45 @@ async fn try_gh_auth_token() -> Option<String> {
     None
 }
 
+#[derive(Clone)]
 pub struct GitHubClient {
     http: Client,
-    auth: AuthConfig,
-    token: String,
-    etags: HashMap<String, String>,
+    cfg: GitHubConfig,
+    api_base: String,
+    token: Arc<RwLock<String>>,
+    etags: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl GitHubClient {
-    pub async fn new(auth: AuthConfig) -> Result<Self> {
-        let token = resolve_token(&auth).await?;
+    pub async fn new(cfg: GitHubConfig) -> Result<Self> {
+        let token = resolve_token(&cfg).await?;
+        Self::with_token(cfg, token)
+    }
+
+    pub fn with_token(cfg: GitHubConfig, token: String) -> Result<Self> {
         let http = Client::builder().timeout(Duration::from_secs(25)).build()?;
+        let api_base = cfg.api_base().to_string();
         Ok(Self {
             http,
-            auth,
-            token,
-            etags: HashMap::new(),
+            cfg,
+            api_base,
+            token: Arc::new(RwLock::new(token)),
+            etags: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    pub async fn refresh_token(&mut self) -> Result<()> {
-        self.token = resolve_token(&self.auth).await?;
+    pub async fn refresh_token(&self) -> Result<()> {
+        let token = resolve_token(&self.cfg).await?;
+        *self.token.write().unwrap() = token;
         Ok(())
     }
 
     fn base_headers(&self) -> Result<HeaderMap> {
+        let token = self.token.read().unwrap().clone();
         let mut h = HeaderMap::new();
         h.insert(
             AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", self.token))?,
+            HeaderValue::from_str(&format!("Bearer {token}"))?,
         );
         h.insert(
             ACCEPT,
@@ -124,12 +139,13 @@ impl GitHubClient {
             "X-GitHub-Api-Version",
             HeaderValue::from_static("2022-11-28"),
         );
-        h.insert(USER_AGENT, HeaderValue::from_static("RunnerKit/0.1"));
+        h.insert(USER_AGENT, HeaderValue::from_static("RunnerKit/0.2"));
         Ok(h)
     }
 
-    pub async fn discover_repos(&self, scope: &ScopeConfig) -> Result<Vec<String>> {
-        let excluded: HashSet<String> = scope
+    pub async fn discover_repos(&self) -> Result<Vec<String>> {
+        let excluded: HashSet<String> = self
+            .cfg
             .exclude_repos
             .iter()
             .map(|r| r.trim().to_ascii_lowercase())
@@ -147,21 +163,23 @@ impl GitHubClient {
             }
         };
 
-        for r in &scope.extra_repos {
+        for r in &self.cfg.repos {
             add(r.clone());
         }
 
-        let limit = scope.recent_repos.clamp(1, 100);
-        match scope.mode {
+        let limit = self.cfg.recent_repos.clamp(1, 100);
+        match self.cfg.scope {
             ScopeMode::Repos => {}
             ScopeMode::Org => {
-                let org = scope
+                let org = self
+                    .cfg
                     .org
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("scope.org is required when scope.mode == org"))?;
+                    .ok_or_else(|| anyhow!("github.org is required when github.scope == org"))?;
                 let url = format!(
-                    "https://api.github.com/orgs/{org}/repos?sort=pushed&direction=desc&per_page={limit}"
+                    "{}/orgs/{org}/repos?sort=pushed&direction=desc&per_page={limit}",
+                    self.api_base
                 );
                 let resp = self
                     .http
@@ -186,7 +204,7 @@ impl GitHubClient {
                 }
             }
             ScopeMode::All => {
-                let affiliations = if scope.include_orgs {
+                let affiliations = if self.cfg.include_orgs {
                     "[OWNER, ORGANIZATION_MEMBER]"
                 } else {
                     "[OWNER]"
@@ -196,7 +214,7 @@ impl GitHubClient {
                 );
                 let resp = self
                     .http
-                    .post("https://api.github.com/graphql")
+                    .post(format!("{}/graphql", self.api_base))
                     .headers(self.base_headers()?)
                     .json(&json!({ "query": query }))
                     .send()
@@ -238,11 +256,38 @@ impl GitHubClient {
         Ok(out)
     }
 
-    pub async fn list_queued_jobs_for_repo(&mut self, repo: &str) -> Result<Vec<QueuedJob>> {
-        let runs_url = format!("https://api.github.com/repos/{repo}/actions/runs?per_page=10");
+    /// Concurrently polls repositories with per-repo `ETag` (`If-None-Match`) caching.
+    pub async fn poll_all_queued_jobs(
+        &self,
+        repos: &[String],
+        concurrency: usize,
+    ) -> Vec<(String, Result<Vec<QueuedJob>>)> {
+        let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+        let mut futs = FuturesUnordered::new();
+
+        for repo in repos {
+            let client = self.clone();
+            let repo_name = repo.clone();
+            let sem = sem.clone();
+            futs.push(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                let res = client.list_queued_jobs_for_repo(&repo_name).await;
+                (repo_name, res)
+            });
+        }
+
+        let mut results = Vec::with_capacity(repos.len());
+        while let Some(item) = futs.next().await {
+            results.push(item);
+        }
+        results
+    }
+
+    pub async fn list_queued_jobs_for_repo(&self, repo: &str) -> Result<Vec<QueuedJob>> {
+        let runs_url = format!("{}/repos/{repo}/actions/runs?per_page=10", self.api_base);
         let mut headers = self.base_headers()?;
-        if let Some(etag) = self.etags.get(repo) {
-            if let Ok(val) = HeaderValue::from_str(etag) {
+        if let Some(etag) = self.etags.lock().unwrap().get(repo).cloned() {
+            if let Ok(val) = HeaderValue::from_str(&etag) {
                 headers.insert(IF_NONE_MATCH, val);
             }
         }
@@ -291,18 +336,19 @@ impl GitHubClient {
 
         if active_runs.is_empty() {
             if let Some(etag) = new_etag {
-                self.etags.insert(repo.to_string(), etag);
+                self.etags.lock().unwrap().insert(repo.to_string(), etag);
             }
             return Ok(Vec::new());
         }
 
         // Skip ETag while a workflow run is active so newly queued matrix jobs are picked up promptly.
-        self.etags.remove(repo);
+        self.etags.lock().unwrap().remove(repo);
 
         let mut queued = Vec::new();
         for run_id in active_runs {
             let jobs_url = format!(
-                "https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100"
+                "{}/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100",
+                self.api_base
             );
             let Ok(resp) = self
                 .http
@@ -349,17 +395,16 @@ impl GitHubClient {
 
     pub async fn generate_jit_config(
         &self,
-        scope: &ScopeConfig,
         repo: &str,
         runner_name: &str,
         labels: &[String],
         work_folder: &str,
     ) -> Result<String> {
-        let url = match (&scope.mode, &scope.org) {
+        let url = match (&self.cfg.scope, &self.cfg.org) {
             (ScopeMode::Org, Some(org)) if !org.is_empty() => {
-                format!("https://api.github.com/orgs/{org}/actions/runners/generate-jitconfig")
+                format!("{}/orgs/{org}/actions/runners/generate-jitconfig", self.api_base)
             }
-            _ => format!("https://api.github.com/repos/{repo}/actions/runners/generate-jitconfig"),
+            _ => format!("{}/repos/{repo}/actions/runners/generate-jitconfig", self.api_base),
         };
 
         let payload = json!({

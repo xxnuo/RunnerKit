@@ -3,31 +3,214 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_RUNNER_VERSION: &str = "2.339.1";
+pub const DEFAULT_CACHE_LISTEN_ADDR: &str = "0.0.0.0:17880";
+pub const DEFAULT_CACHE_ADVERTISE_HOST: &str = "host.oskit.internal";
+pub const DEFAULT_CONTROL_TCP_ADDR: &str = "127.0.0.1:17881";
+pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ScopeMode {
     #[default]
     All,
-    Repos,
     Org,
+    Repos,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PoolPlatform {
+    #[default]
+    Linux,
+    Windows,
+    Macos,
+}
+
+impl PoolPlatform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+            Self::Macos => "macos",
+        }
+    }
+
+    pub fn cache_mount_target(self) -> &'static str {
+        match self {
+            Self::Linux | Self::Macos => "/cache",
+            Self::Windows => r"C:\cache",
+        }
+    }
+
+    pub fn default_fs(self) -> &'static str {
+        match self {
+            Self::Linux => "ext4",
+            Self::Windows => "ntfs",
+            Self::Macos => "apfs",
+        }
+    }
+
+    pub fn infer(image: &str, labels: &[String]) -> Self {
+        let lower_img = image.to_ascii_lowercase();
+        let has_label = |needle: &str| {
+            labels
+                .iter()
+                .any(|l| l.trim().eq_ignore_ascii_case(needle))
+        };
+        if has_label("windows") || lower_img.contains("windows") || lower_img.contains("win-") {
+            Self::Windows
+        } else if has_label("macos")
+            || has_label("darwin")
+            || lower_img.contains("macos")
+            || lower_img.contains("darwin")
+            || lower_img.contains("sequoia")
+        {
+            Self::Macos
+        } else {
+            Self::Linux
+        }
+    }
+
+    pub fn oci_platform(self, labels: &[String], image: &str) -> String {
+        let os = match self {
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+            Self::Macos => "darwin",
+        };
+        let lower_img = image.to_ascii_lowercase();
+        let is_arm = labels
+            .iter()
+            .any(|l| {
+                let s = l.trim().to_ascii_lowercase();
+                s == "arm64" || s == "aarch64"
+            })
+            || lower_img.contains("arm64")
+            || lower_img.contains("aarch64");
+        let arch = if is_arm { "arm64" } else { "amd64" };
+        format!("{os}/{arch}")
+    }
+}
+
+impl std::fmt::Display for PoolPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScopeConfig {
+pub struct NodeConfig {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oskit_endpoint: Option<String>,
+    #[serde(default = "default_max_vcpus")]
+    pub max_vcpus: u32,
+    #[serde(default = "default_max_memory_mib")]
+    pub max_memory_mib: u64,
+    #[serde(default = "default_reserve_memory_mib")]
+    pub reserve_memory_mib: u64,
+    #[serde(default = "default_cache_max_gb")]
+    pub local_actions_cache_max_gb: u64,
+    #[serde(default = "default_cache_listen_addr")]
+    pub cache_listen_addr: String,
+    #[serde(default = "default_cache_advertise_host")]
+    pub cache_advertise_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_addr: Option<String>,
+}
+
+fn default_max_vcpus() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(4)
+}
+
+fn default_max_memory_mib() -> u64 {
+    8192
+}
+
+fn default_reserve_memory_mib() -> u64 {
+    2048
+}
+
+fn default_cache_max_gb() -> u64 {
+    80
+}
+
+fn default_cache_listen_addr() -> String {
+    DEFAULT_CACHE_LISTEN_ADDR.to_string()
+}
+
+fn default_cache_advertise_host() -> String {
+    DEFAULT_CACHE_ADVERTISE_HOST.to_string()
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self {
+            name: default_node_name(),
+            oskit_endpoint: None,
+            max_vcpus: default_max_vcpus(),
+            max_memory_mib: default_max_memory_mib(),
+            reserve_memory_mib: default_reserve_memory_mib(),
+            local_actions_cache_max_gb: default_cache_max_gb(),
+            cache_listen_addr: default_cache_listen_addr(),
+            cache_advertise_host: default_cache_advertise_host(),
+            control_addr: None,
+        }
+    }
+}
+
+fn default_node_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .map(|s| sanitize_name(&s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "runnerkit-node-01".to_string())
+}
+
+fn sanitize_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else if ch == '.' || ch == ' ' {
+            out.push('-');
+        }
+    }
+    out.chars().take(48).collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubConfig {
     #[serde(default)]
-    pub mode: ScopeMode,
+    pub scope: ScopeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_repos: Vec<String>,
     #[serde(default = "default_recent_repos")]
     pub recent_repos: usize,
     #[serde(default = "default_true")]
     pub include_orgs: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extra_repos: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub exclude_repos: Vec<String>,
+    #[serde(default = "default_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+    #[serde(default = "default_poll_concurrency")]
+    pub poll_concurrency: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub org: Option<String>,
+    pub token_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub gh_cli: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_listen_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_secret_env: Option<String>,
 }
 
 fn default_recent_repos() -> usize {
@@ -38,248 +221,91 @@ fn default_true() -> bool {
     true
 }
 
-impl Default for ScopeConfig {
+fn default_poll_interval_secs() -> u64 {
+    5
+}
+
+fn default_poll_concurrency() -> usize {
+    8
+}
+
+impl Default for GitHubConfig {
     fn default() -> Self {
         Self {
-            mode: ScopeMode::All,
+            scope: ScopeMode::All,
+            org: None,
+            repos: Vec::new(),
+            exclude_repos: Vec::new(),
             recent_repos: default_recent_repos(),
             include_orgs: true,
-            extra_repos: Vec::new(),
-            exclude_repos: Vec::new(),
-            org: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuthConfig {
-    #[serde(default = "default_true")]
-    pub gh_cli: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_env: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_file: Option<PathBuf>,
-}
-
-impl Default for AuthConfig {
-    fn default() -> Self {
-        Self {
-            gh_cli: true,
+            poll_interval_secs: default_poll_interval_secs(),
+            poll_concurrency: default_poll_concurrency(),
             token_env: None,
             token_file: None,
+            gh_cli: true,
+            api_base_url: None,
+            webhook_listen_addr: None,
+            webhook_secret_env: Some("RUNNERKIT_WEBHOOK_SECRET".to_string()),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DockerConfig {
-    pub image: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub template: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub docker_host: Option<String>,
-    #[serde(default)]
-    pub orbstack: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extra_args: Vec<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub env: HashMap<String, String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TartConfig {
-    pub base_image: String,
-    pub base_vm: String,
-    #[serde(default = "default_tart_cred")]
-    pub ssh_user: String,
-    #[serde(default = "default_tart_cred")]
-    pub ssh_password: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_mb: Option<u32>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub env: HashMap<String, String>,
-}
-
-fn default_tart_cred() -> String {
-    "admin".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct LocalConfig {
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub env: HashMap<String, String>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum BackendType {
-    Docker,
-    Tart,
-    Local,
-}
-
-impl std::fmt::Display for BackendType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Docker => write!(f, "docker"),
-            Self::Tart => write!(f, "tart"),
-            Self::Local => write!(f, "local"),
-        }
+impl GitHubConfig {
+    pub fn api_base(&self) -> &str {
+        self.api_base_url
+            .as_deref()
+            .map(|s| s.trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_GITHUB_API_BASE)
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunnerConfig {
+pub struct PoolConfig {
     pub name: String,
+    #[serde(default)]
+    pub platform: Option<PoolPlatform>,
+    pub image: String,
     pub labels: Vec<String>,
-    #[serde(default = "default_concurrency")]
-    pub concurrency: usize,
-    #[serde(default = "default_poll_interval")]
-    pub poll_interval_secs: u64,
-    #[serde(default = "default_runner_version")]
-    pub runner_version: String,
-    #[serde(default)]
-    pub scope: ScopeConfig,
-    #[serde(default)]
-    pub auth: AuthConfig,
-    pub backend: BackendType,
+    #[serde(default = "default_pool_cpus")]
+    pub cpus: u32,
+    #[serde(default = "default_pool_memory_mib")]
+    pub memory_mib: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub docker: Option<DockerConfig>,
+    pub disk_gb: Option<u64>,
+    #[serde(default = "default_pool_concurrency")]
+    pub max_concurrency: usize,
+    pub toolchain_volume: String,
+    #[serde(default = "default_toolchain_size_gb")]
+    pub toolchain_size_gb: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tart: Option<TartConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local: Option<LocalConfig>,
+    pub runner_cmd: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+    #[serde(default = "default_true")]
+    pub auto_warmup: bool,
 }
 
-fn default_concurrency() -> usize {
+fn default_pool_cpus() -> u32 {
+    2
+}
+
+fn default_pool_memory_mib() -> u64 {
+    4096
+}
+
+fn default_pool_concurrency() -> usize {
     1
 }
 
-fn default_poll_interval() -> u64 {
-    10
+fn default_toolchain_size_gb() -> u64 {
+    64
 }
 
-fn default_runner_version() -> String {
-    DEFAULT_RUNNER_VERSION.to_string()
-}
-
-#[derive(Debug, Clone)]
-pub struct RunnerPaths {
-    pub home: PathBuf,
-    pub root: PathBuf,
-    pub config_file: PathBuf,
-    pub cache_root: PathBuf,
-    pub work_root: PathBuf,
-    pub build_dir: PathBuf,
-    pub runner_bin_dir: PathBuf,
-    pub log_file: PathBuf,
-}
-
-impl RunnerPaths {
-    pub fn for_runner(home: &Path, name: &str) -> Self {
-        let root = home.join("runners").join(name);
-        Self {
-            home: home.to_path_buf(),
-            config_file: root.join("config.json"),
-            cache_root: root.join("cache"),
-            work_root: root.join("work"),
-            build_dir: root.join("build"),
-            runner_bin_dir: root.join("runner-bin"),
-            log_file: root.join("runnerkit.log"),
-            root,
-        }
-    }
-
-    pub fn slot_cache_dir(&self, slot: usize) -> PathBuf {
-        self.cache_root.join(format!("slot-{slot}"))
-    }
-}
-
-pub fn default_home_dir() -> Result<PathBuf> {
-    if let Ok(env_home) = std::env::var("RUNNERKIT_HOME") {
-        let trimmed = env_home.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
-        }
-    }
-    if cfg!(windows) {
-        return Ok(PathBuf::from(r"C:\RunnerKit"));
-    }
-    let home = dirs::home_dir().context("cannot determine home directory")?;
-    Ok(home.join(".runnerkit"))
-}
-
-pub fn validate_name(name: &str) -> Result<()> {
-    if name.is_empty() || name.len() > 48 {
-        bail!("runner name must be 1..48 characters");
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        bail!("runner name {name:?} may only contain ASCII letters, digits, '-' and '_'");
-    }
-    Ok(())
-}
-
-impl RunnerConfig {
-    pub fn apply_defaults(&mut self) {
-        if self.concurrency == 0 {
-            self.concurrency = 1;
-        }
-        if self.poll_interval_secs == 0 {
-            self.poll_interval_secs = 10;
-        }
-        if self.runner_version.is_empty() {
-            self.runner_version = DEFAULT_RUNNER_VERSION.to_string();
-        }
-        if self.scope.recent_repos == 0 {
-            self.scope.recent_repos = 25;
-        }
-        if let Some(tart) = self.tart.as_mut() {
-            if tart.ssh_user.is_empty() {
-                tart.ssh_user = "admin".to_string();
-            }
-            if tart.ssh_password.is_empty() {
-                tart.ssh_password = "admin".to_string();
-            }
-        }
-        if self.backend == BackendType::Local && self.local.is_none() {
-            self.local = Some(LocalConfig::default());
-        }
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        validate_name(&self.name)?;
-        if self.concurrency < 1 {
-            bail!("concurrency must be >= 1");
-        }
-        match self.backend {
-            BackendType::Docker => {
-                if self
-                    .docker
-                    .as_ref()
-                    .map(|d| d.image.is_empty())
-                    .unwrap_or(true)
-                {
-                    bail!("docker.image is required for docker backend");
-                }
-            }
-            BackendType::Tart => {
-                if self
-                    .tart
-                    .as_ref()
-                    .map(|t| t.base_vm.is_empty())
-                    .unwrap_or(true)
-                {
-                    bail!("tart.base_vm is required for tart backend");
-                }
-            }
-            BackendType::Local => {}
-        }
-        Ok(())
+impl PoolConfig {
+    pub fn resolved_platform(&self) -> PoolPlatform {
+        self.platform
+            .unwrap_or_else(|| PoolPlatform::infer(&self.image, &self.labels))
     }
 
     pub fn normalized_labels(&self) -> Vec<String> {
@@ -305,11 +331,114 @@ impl RunnerConfig {
         out
     }
 
+    pub fn oci_platform(&self) -> String {
+        self.resolved_platform()
+            .oci_platform(&self.labels, &self.image)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_name(&self.name, "pool name")?;
+        if self.image.trim().is_empty() {
+            bail!("pool {:?}: image must not be empty", self.name);
+        }
+        if self.toolchain_volume.trim().is_empty() {
+            bail!("pool {:?}: toolchain_volume must not be empty", self.name);
+        }
+        if self.cpus == 0 {
+            bail!("pool {:?}: cpus must be >= 1", self.name);
+        }
+        if self.memory_mib < 64 {
+            bail!("pool {:?}: memory_mib must be >= 64", self.name);
+        }
+        if self.max_concurrency == 0 {
+            bail!("pool {:?}: max_concurrency must be >= 1", self.name);
+        }
+        if self.toolchain_size_gb == 0 {
+            bail!("pool {:?}: toolchain_size_gb must be >= 1", self.name);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunnerKitConfig {
+    pub node: NodeConfig,
+    #[serde(default)]
+    pub github: GitHubConfig,
+    #[serde(default)]
+    pub pools: Vec<PoolConfig>,
+}
+
+impl RunnerKitConfig {
+    pub fn apply_defaults(&mut self) {
+        if self.node.max_vcpus == 0 {
+            self.node.max_vcpus = default_max_vcpus();
+        }
+        if self.node.max_memory_mib == 0 {
+            self.node.max_memory_mib = default_max_memory_mib();
+        }
+        if self.node.cache_listen_addr.trim().is_empty() {
+            self.node.cache_listen_addr = default_cache_listen_addr();
+        }
+        if self.node.cache_advertise_host.trim().is_empty() {
+            self.node.cache_advertise_host = default_cache_advertise_host();
+        }
+        if self.github.recent_repos == 0 {
+            self.github.recent_repos = default_recent_repos();
+        }
+        if self.github.poll_interval_secs == 0 {
+            self.github.poll_interval_secs = default_poll_interval_secs();
+        }
+        if self.github.poll_concurrency == 0 {
+            self.github.poll_concurrency = default_poll_concurrency();
+        }
+        for pool in &mut self.pools {
+            if pool.platform.is_none() {
+                pool.platform = Some(PoolPlatform::infer(&pool.image, &pool.labels));
+            }
+            if pool.toolchain_size_gb == 0 {
+                pool.toolchain_size_gb = default_toolchain_size_gb();
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_name(&self.node.name, "node.name")?;
+        if self.node.max_vcpus == 0 {
+            bail!("node.max_vcpus must be >= 1");
+        }
+        if self.node.max_memory_mib < 64 {
+            bail!("node.max_memory_mib must be >= 64");
+        }
+        if self.node.local_actions_cache_max_gb == 0 {
+            bail!("node.local_actions_cache_max_gb must be >= 1");
+        }
+        if self.github.scope == ScopeMode::Org
+            && self
+                .github
+                .org
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            bail!("github.org is required when github.scope == \"org\"");
+        }
+        let mut seen_pools = HashSet::new();
+        for pool in &self.pools {
+            pool.validate()?;
+            if !seen_pools.insert(pool.name.to_ascii_lowercase()) {
+                bail!("duplicate pool name {:?}", pool.name);
+            }
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config {}", path.display()))?;
-        let mut cfg: Self = serde_json::from_str(&text)
-            .with_context(|| format!("failed to parse config {}", path.display()))?;
+        let mut cfg: Self = toml::from_str(&text)
+            .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
         cfg.apply_defaults();
         cfg.validate()?;
         Ok(cfg)
@@ -321,9 +450,12 @@ impl RunnerConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut data = serde_json::to_string_pretty(self)?;
-        data.push('\n');
-        std::fs::write(path, data)
+        let mut text = toml::to_string_pretty(self)
+            .context("failed to serialize RunnerKit config to TOML")?;
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        std::fs::write(path, text)
             .with_context(|| format!("failed to write config {}", path.display()))?;
         #[cfg(unix)]
         {
@@ -332,24 +464,144 @@ impl RunnerConfig {
         }
         Ok(())
     }
-}
 
-pub fn list_configured_runners(home: &Path) -> Result<Vec<String>> {
-    let dir = home.join("runners");
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() && entry.path().join("config.json").exists() {
-            if let Some(name) = entry.file_name().to_str() {
-                names.push(name.to_string());
-            }
+    pub fn default_template() -> Self {
+        Self {
+            node: NodeConfig::default(),
+            github: GitHubConfig::default(),
+            pools: vec![PoolConfig {
+                name: "linux-x64-fast".to_string(),
+                platform: Some(PoolPlatform::Linux),
+                image: "127.0.0.1:5000/oskit/rk-linux-amd64:latest".to_string(),
+                labels: vec!["self-hosted".into(), "linux".into(), "x64".into()],
+                cpus: 4,
+                memory_mib: 6144,
+                disk_gb: None,
+                max_concurrency: 2,
+                toolchain_volume: "rk-toolchain-linux-amd64".to_string(),
+                toolchain_size_gb: 64,
+                runner_cmd: None,
+                env: HashMap::new(),
+                auto_warmup: true,
+            }],
         }
     }
-    names.sort();
-    Ok(names)
+
+    pub fn add_pool(&mut self, pool: PoolConfig) -> Result<()> {
+        pool.validate()?;
+        if self
+            .pools
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&pool.name))
+        {
+            bail!("pool {:?} already exists", pool.name);
+        }
+        self.pools.push(pool);
+        Ok(())
+    }
+
+    pub fn remove_pool(&mut self, name: &str) -> Result<bool> {
+        let before = self.pools.len();
+        self.pools.retain(|p| !p.name.eq_ignore_ascii_case(name));
+        Ok(self.pools.len() != before)
+    }
+
+    pub fn control_endpoint_str(&self, paths: &RuntimePaths) -> String {
+        if let Some(addr) = &self.node.control_addr {
+            let trimmed = addr.trim();
+            if !trimmed.is_empty() {
+                if trimmed.starts_with("unix://")
+                    || trimmed.starts_with("tcp://")
+                    || trimmed.starts_with("http://")
+                {
+                    return trimmed.to_string();
+                }
+                if cfg!(windows) || trimmed.contains(':') {
+                    return format!("http://{trimmed}");
+                }
+                return format!("unix://{trimmed}");
+            }
+        }
+        #[cfg(unix)]
+        {
+            format!("unix://{}", paths.control_sock.display())
+        }
+        #[cfg(windows)]
+        {
+            let _ = paths;
+            format!("http://{DEFAULT_CONTROL_TCP_ADDR}")
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimePaths {
+    pub home: PathBuf,
+    pub config_file: PathBuf,
+    pub state_db: PathBuf,
+    pub actions_cache_dir: PathBuf,
+    pub job_logs_dir: PathBuf,
+    pub run_dir: PathBuf,
+    pub control_sock: PathBuf,
+    pub daemon_log: PathBuf,
+}
+
+impl RuntimePaths {
+    pub fn from_home(home: &Path, config_override: Option<&Path>) -> Self {
+        let logs_dir = home.join("logs");
+        let run_dir = home.join("run");
+        Self {
+            home: home.to_path_buf(),
+            config_file: config_override
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home.join("config.toml")),
+            state_db: home.join("state.db"),
+            actions_cache_dir: home.join("actions-cache"),
+            job_logs_dir: logs_dir.join("jobs"),
+            control_sock: run_dir.join("control.sock"),
+            daemon_log: logs_dir.join("runnerkitd.log"),
+            run_dir,
+        }
+    }
+
+    pub fn ensure_dirs(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.home)?;
+        std::fs::create_dir_all(&self.actions_cache_dir)?;
+        std::fs::create_dir_all(&self.job_logs_dir)?;
+        std::fs::create_dir_all(&self.run_dir)?;
+        Ok(())
+    }
+
+    pub fn job_log_path(&self, job_id: u64) -> PathBuf {
+        self.job_logs_dir.join(format!("{job_id}.log"))
+    }
+}
+
+pub fn default_home_dir() -> Result<PathBuf> {
+    if let Ok(env_home) = std::env::var("RUNNERKIT_HOME") {
+        let trimmed = env_home.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    if cfg!(windows) {
+        return Ok(PathBuf::from(r"C:\RunnerKit"));
+    }
+    let home = dirs::home_dir().context("cannot determine home directory")?;
+    Ok(home.join(".runnerkit"))
+}
+
+pub fn validate_name(name: &str, field: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 64 {
+        bail!("{field} must be 1..64 characters");
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        bail!("{field} {name:?} may only contain ASCII letters, digits, '-' and '_'");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -357,43 +609,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_json_config() {
-        let cfg = RunnerConfig {
-            name: "linux-x64".to_string(),
-            labels: vec!["linux".to_string(), "x64".to_string(), "Linux".to_string()],
-            concurrency: 2,
-            poll_interval_secs: 10,
-            runner_version: DEFAULT_RUNNER_VERSION.to_string(),
-            scope: ScopeConfig::default(),
-            auth: AuthConfig::default(),
-            backend: BackendType::Docker,
-            docker: Some(DockerConfig {
-                image: "runnerkit:linux-x64".to_string(),
-                template: Some("linux-x64".to_string()),
-                docker_host: None,
-                orbstack: false,
-                extra_args: vec![],
-                env: HashMap::new(),
-            }),
-            tart: None,
-            local: None,
-        };
-        let encoded = serde_json::to_string_pretty(&cfg).unwrap();
-        let mut decoded: RunnerConfig = serde_json::from_str(&encoded).unwrap();
-        decoded.apply_defaults();
-        assert_eq!(decoded.name, "linux-x64");
+    fn toml_config_roundtrip() {
+        let raw = r#"
+[node]
+name = "office-idle-workstation-01"
+max_vcpus = 16
+max_memory_mib = 26624
+reserve_memory_mib = 4096
+local_actions_cache_max_gb = 80
+cache_listen_addr = "0.0.0.0:17880"
+
+[github]
+scope = "all"
+poll_interval_secs = 5
+poll_concurrency = 8
+webhook_secret_env = "RUNNERKIT_WEBHOOK_SECRET"
+
+[[pools]]
+name = "linux-x64-fast"
+image = "127.0.0.1:5000/oskit/rk-linux-amd64:latest"
+labels = ["self-hosted", "linux", "x64", "Linux"]
+cpus = 4
+memory_mib = 6144
+max_concurrency = 4
+toolchain_volume = "rk-toolchain-linux-amd64"
+
+[[pools]]
+name = "windows-x64-msvc"
+image = "127.0.0.1:5000/oskit/rk-windows-amd64:latest"
+labels = ["self-hosted", "windows", "x64"]
+cpus = 4
+memory_mib = 8192
+max_concurrency = 2
+toolchain_volume = "rk-toolchain-win-amd64"
+"#;
+        let mut cfg: RunnerKitConfig = toml::from_str(raw).unwrap();
+        cfg.apply_defaults();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.pools.len(), 2);
+        assert_eq!(cfg.pools[0].resolved_platform(), PoolPlatform::Linux);
         assert_eq!(
-            decoded.normalized_labels(),
+            cfg.pools[0].normalized_labels(),
             vec!["self-hosted", "linux", "x64"]
         );
-        cfg.validate().unwrap();
+        assert_eq!(cfg.pools[1].resolved_platform(), PoolPlatform::Windows);
+        assert_eq!(cfg.pools[1].resolved_platform().cache_mount_target(), r"C:\cache");
+        assert_eq!(cfg.pools[1].toolchain_size_gb, 64);
     }
 
     #[test]
-    fn validate_name_rules() {
-        assert!(validate_name("linux-x64_1").is_ok());
-        assert!(validate_name("").is_err());
-        assert!(validate_name("bad/name").is_err());
-        assert!(validate_name("bad name").is_err());
+    fn duplicate_pool_rejected() {
+        let mut cfg = RunnerKitConfig::default_template();
+        let dup = cfg.pools[0].clone();
+        assert!(cfg.add_pool(dup).is_err());
     }
 }

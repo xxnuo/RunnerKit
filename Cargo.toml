@@ -1,21 +1,30 @@
 [package]
 name = "runnerkit"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Cross-OS ephemeral GitHub Actions self-hosted runner toolkit with persistent caching and multi-repo JIT dispatch"
+description = "Cross-OS ephemeral GitHub Actions self-hosted runner daemon powered by OSKit with dual-layer caching"
 license = "MIT"
 
 [dependencies]
 anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+hex = "0.4"
+oskit-client = { path = "../OSKit/crates/oskit-client" }
+redb = "5.0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 
 [profile.release]
 lto = true

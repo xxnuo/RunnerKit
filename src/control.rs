@@ -1,0 +1,404 @@
+use crate::budget::{BudgetSnapshot, ResourceBudget};
+use crate::cache_server::{CachePruneResult, CacheServerState, CacheStatus};
+use crate::config::{PoolConfig, RuntimePaths};
+use crate::oskit_runner::LogHub;
+use crate::statedb::{JobCounts, JobRecord, StateDb};
+use anyhow::{bail, Result};
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream;
+use oskit_client::{Endpoint, Transport};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::io::AsyncReadExt;
+use tokio::sync::broadcast::error::RecvError;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolStatus {
+    pub name: String,
+    pub platform: String,
+    pub image: String,
+    pub labels: Vec<String>,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    pub active_slots: usize,
+    pub max_concurrency: usize,
+    pub toolchain_volume: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub node_name: String,
+    pub uptime_secs: u64,
+    pub budget: BudgetSnapshot,
+    pub pools: Vec<PoolStatus>,
+    pub jobs: JobCounts,
+    pub cache: CacheStatus,
+    pub cache_listen_addr: String,
+    pub webhook_listen_addr: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct ControlState {
+    pub node_name: String,
+    pub started_at: Instant,
+    pub pools: Arc<Vec<PoolConfig>>,
+    pub budget: ResourceBudget,
+    pub db: StateDb,
+    pub cache: CacheServerState,
+    pub log_hub: LogHub,
+    pub paths: RuntimePaths,
+    pub cache_listen_addr: String,
+    pub webhook_listen_addr: Option<String>,
+}
+
+pub fn control_router(state: ControlState) -> Router {
+    Router::new()
+        .route("/v1/status", get(handle_status))
+        .route("/v1/jobs", get(handle_jobs))
+        .route("/v1/logs/{job_id}", get(handle_logs))
+        .route("/v1/cache/status", get(handle_cache_status))
+        .route("/v1/cache/prune", post(handle_cache_prune))
+        .with_state(state)
+}
+
+async fn handle_status(State(state): State<ControlState>) -> Response {
+    let budget = state.budget.snapshot();
+    let jobs = match state.db.job_counts() {
+        Ok(c) => c,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let cache = match state.cache.status() {
+        Ok(c) => c,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let pools = state
+        .pools
+        .iter()
+        .map(|p| PoolStatus {
+            name: p.name.clone(),
+            platform: p.resolved_platform().to_string(),
+            image: p.image.clone(),
+            labels: p.normalized_labels(),
+            cpus: p.cpus,
+            memory_mib: p.memory_mib,
+            active_slots: *budget.pool_active.get(&p.name).unwrap_or(&0),
+            max_concurrency: p.max_concurrency,
+            toolchain_volume: p.toolchain_volume.clone(),
+        })
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(DaemonStatus {
+            node_name: state.node_name.clone(),
+            uptime_secs: state.started_at.elapsed().as_secs(),
+            budget,
+            pools,
+            jobs,
+            cache,
+            cache_listen_addr: state.cache_listen_addr.clone(),
+            webhook_listen_addr: state.webhook_listen_addr.clone(),
+        }),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct JobsQuery {
+    #[serde(default = "default_jobs_limit")]
+    limit: usize,
+}
+
+fn default_jobs_limit() -> usize {
+    50
+}
+
+async fn handle_jobs(State(state): State<ControlState>, Query(q): Query<JobsQuery>) -> Response {
+    match state.db.list_jobs(q.limit) {
+        Ok(items) => (StatusCode::OK, Json(items)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    #[serde(default)]
+    follow: bool,
+}
+
+async fn handle_logs(
+    State(state): State<ControlState>,
+    Path(job_id): Path<u64>,
+    Query(q): Query<LogsQuery>,
+) -> Response {
+    // Subscribe BEFORE reading existing file to guarantee zero gap and zero duplication.
+    let rx = if q.follow {
+        state.log_hub.subscribe(job_id)
+    } else {
+        None
+    };
+
+    let log_path = state.paths.job_log_path(job_id);
+    let initial = match tokio::fs::read(&log_path).await {
+        Ok(bytes) => bytes,
+        Err(_) if rx.is_some() => Vec::new(),
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                format!("no log file for job {job_id}"),
+            )
+                .into_response();
+        }
+    };
+    let initial_len = initial.len() as u64;
+
+    if !q.follow || rx.is_none() {
+        let mut resp = Response::new(Body::from(initial));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        return resp;
+    }
+
+    let rx = rx.unwrap();
+    let s = stream::unfold(
+        (Some(Bytes::from(initial)), Some(rx), initial_len),
+        |(mut init, mut rx_opt, min_offset)| async move {
+            if let Some(bytes) = init.take() {
+                if !bytes.is_empty() {
+                    return Some((Ok::<Bytes, std::io::Error>(bytes), (None, rx_opt, min_offset)));
+                }
+            }
+            let rx = rx_opt.as_mut()?;
+            loop {
+                match rx.recv().await {
+                    Ok((end_offset, line)) => {
+                        if end_offset <= min_offset {
+                            continue;
+                        }
+                        return Some((
+                            Ok::<Bytes, std::io::Error>(Bytes::from(line)),
+                            (None, rx_opt, min_offset.max(end_offset)),
+                        ));
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
+
+    let mut resp = Response::new(Body::from_stream(s));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp
+}
+
+async fn handle_cache_status(State(state): State<ControlState>) -> Response {
+    match state.cache.status() {
+        Ok(st) => (StatusCode::OK, Json(st)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub struct PruneRequest {
+    #[serde(default)]
+    pub max_gb: Option<u64>,
+}
+
+async fn handle_cache_prune(
+    State(state): State<ControlState>,
+    body: Bytes,
+) -> Response {
+    let req: PruneRequest = if body.is_empty() {
+        PruneRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        }
+    };
+    let target = match req.max_gb {
+        Some(gb) => gb.saturating_mul(GIB),
+        None => match state.cache.status() {
+            Ok(st) => st.max_bytes,
+            Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        },
+    };
+    match state.cache.prune_to_bytes(target).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+/// Bind and serve the control HTTP API on either a Unix socket or TCP address.
+pub async fn bind_control_listener(endpoint_str: &str) -> Result<ControlListener> {
+    let ep = Endpoint::parse(endpoint_str)?;
+    match ep {
+        Endpoint::Unix(path) => {
+            #[cfg(unix)]
+            {
+                if let Some(parent) = path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                let _ = tokio::fs::remove_file(&path).await;
+                let listener = tokio::net::UnixListener::bind(&path)?;
+                Ok(ControlListener::Unix(listener, path))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                bail!("unix control socket is not supported on this platform")
+            }
+        }
+        Endpoint::Tcp { host, port, .. } => {
+            let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
+            Ok(ControlListener::Tcp(listener))
+        }
+        Endpoint::NamedPipe(_) => {
+            bail!("named pipe control listener is not implemented; use a TCP address")
+        }
+    }
+}
+
+pub enum ControlListener {
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener, std::path::PathBuf),
+    Tcp(tokio::net::TcpListener),
+}
+
+impl ControlListener {
+    pub fn endpoint_str(&self) -> String {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(_, path) => format!("unix://{}", path.display()),
+            Self::Tcp(l) => match l.local_addr() {
+                Ok(addr) => format!("http://{addr}"),
+                Err(_) => String::new(),
+            },
+        }
+    }
+
+    pub async fn serve(
+        self,
+        router: Router,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(listener, path) => {
+                let res = axum::serve(listener, router)
+                    .with_graceful_shutdown(shutdown)
+                    .await;
+                let _ = std::fs::remove_file(&path);
+                res?;
+            }
+            Self::Tcp(listener) => {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(shutdown)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Client for communicating with the running `runnerkit daemon` control endpoint.
+#[derive(Clone)]
+pub struct ControlClient {
+    transport: Transport,
+}
+
+impl ControlClient {
+    pub fn from_endpoint_str(endpoint_str: &str) -> Result<Self> {
+        let ep = Endpoint::parse(endpoint_str)?;
+        Ok(Self {
+            transport: Transport::new(ep, ""),
+        })
+    }
+
+    pub async fn status(&self) -> Result<DaemonStatus> {
+        let resp = self.transport.request("GET", "/v1/status", &[], None).await?;
+        if !resp.is_success() {
+            return Err(resp.into_api_error().await.into());
+        }
+        let bytes = resp.read_all_bytes().await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub async fn jobs(&self, limit: usize) -> Result<Vec<JobRecord>> {
+        let path = format!("/v1/jobs?limit={limit}");
+        let resp = self.transport.request("GET", &path, &[], None).await?;
+        if !resp.is_success() {
+            return Err(resp.into_api_error().await.into());
+        }
+        let bytes = resp.read_all_bytes().await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub async fn cache_status(&self) -> Result<CacheStatus> {
+        let resp = self
+            .transport
+            .request("GET", "/v1/cache/status", &[], None)
+            .await?;
+        if !resp.is_success() {
+            return Err(resp.into_api_error().await.into());
+        }
+        let bytes = resp.read_all_bytes().await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub async fn cache_prune(&self, max_gb: Option<u64>) -> Result<CachePruneResult> {
+        let payload = serde_json::to_vec(&serde_json::json!({ "max_gb": max_gb }))?;
+        let resp = self
+            .transport
+            .request(
+                "POST",
+                "/v1/cache/prune",
+                &[("Content-Type", "application/json")],
+                Some(&payload),
+            )
+            .await?;
+        if !resp.is_success() {
+            return Err(resp.into_api_error().await.into());
+        }
+        let bytes = resp.read_all_bytes().await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub async fn stream_logs(
+        &self,
+        job_id: u64,
+        follow: bool,
+        mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let path = format!("/v1/logs/{job_id}?follow={follow}");
+        let mut resp = self.transport.request("GET", &path, &[], None).await?;
+        if !resp.is_success() {
+            return Err(resp.into_api_error().await.into());
+        }
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = resp.body.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            on_chunk(&buf[..n])?;
+        }
+        Ok(())
+    }
+}
