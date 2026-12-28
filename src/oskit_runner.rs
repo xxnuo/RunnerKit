@@ -342,9 +342,10 @@ impl OskitRunner {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
         let log_path_str = log_path.to_string_lossy().to_string();
+        // Register log channel before notifying caller so immediate SSE subscribers never miss early lines.
+        let tx = self.log_hub.register(job.id);
         on_started(&cid, vm_boot_ms, &log_path_str);
 
-        let tx = self.log_hub.register(job.id);
         let client_for_logs = self.client.clone();
         let cid_for_logs = cid.clone();
         let log_path_clone = log_path.clone();

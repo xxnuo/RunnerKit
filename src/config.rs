@@ -6,7 +6,133 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_CACHE_LISTEN_ADDR: &str = "0.0.0.0:17880";
 pub const DEFAULT_CACHE_ADVERTISE_HOST: &str = "host.oskit.internal";
 pub const DEFAULT_CONTROL_TCP_ADDR: &str = "127.0.0.1:17881";
+pub const DEFAULT_DASHBOARD_LISTEN_ADDR: &str = "127.0.0.1:9080";
+pub const DEFAULT_FLEET_TOKEN_ENV: &str = "RUNNERKIT_FLEET_TOKEN";
+pub const DEFAULT_FLEET_HEARTBEAT_INTERVAL_SECS: u64 = 3;
+pub const DEFAULT_FLEET_NODE_TTL_SECS: u64 = 15;
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FleetRole {
+    #[default]
+    Standalone,
+    Hub,
+    Worker,
+}
+
+impl FleetRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standalone => "standalone",
+            Self::Hub => "hub",
+            Self::Worker => "worker",
+        }
+    }
+}
+
+impl std::fmt::Display for FleetRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_dashboard_listen_addr")]
+    pub listen_addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token_env: Option<String>,
+}
+
+fn default_dashboard_listen_addr() -> String {
+    DEFAULT_DASHBOARD_LISTEN_ADDR.to_string()
+}
+
+impl Default for DashboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_addr: default_dashboard_listen_addr(),
+            auth_token_env: None,
+        }
+    }
+}
+
+impl DashboardConfig {
+    pub fn resolved_admin_token(&self) -> (bool, Option<String>) {
+        let Some(env_name) = self
+            .auth_token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return (false, None);
+        };
+        let token = std::env::var(env_name)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        (true, token)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetConfig {
+    #[serde(default)]
+    pub role: FleetRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertise_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+    #[serde(default = "default_fleet_heartbeat_interval_secs")]
+    pub heartbeat_interval_secs: u64,
+    #[serde(default = "default_fleet_node_ttl_secs")]
+    pub node_ttl_secs: u64,
+}
+
+fn default_fleet_heartbeat_interval_secs() -> u64 {
+    DEFAULT_FLEET_HEARTBEAT_INTERVAL_SECS
+}
+
+fn default_fleet_node_ttl_secs() -> u64 {
+    DEFAULT_FLEET_NODE_TTL_SECS
+}
+
+impl Default for FleetConfig {
+    fn default() -> Self {
+        Self {
+            role: FleetRole::Standalone,
+            hub_url: None,
+            advertise_url: None,
+            token_env: None,
+            heartbeat_interval_secs: default_fleet_heartbeat_interval_secs(),
+            node_ttl_secs: default_fleet_node_ttl_secs(),
+        }
+    }
+}
+
+impl FleetConfig {
+    pub fn token_env_name(&self) -> &str {
+        self.token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_FLEET_TOKEN_ENV)
+    }
+
+    pub fn resolve_token(&self) -> Option<String> {
+        let env_name = self.token_env_name();
+        std::env::var(env_name)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -366,6 +492,10 @@ pub struct RunnerKitConfig {
     #[serde(default)]
     pub github: GitHubConfig,
     #[serde(default)]
+    pub dashboard: DashboardConfig,
+    #[serde(default)]
+    pub fleet: FleetConfig,
+    #[serde(default)]
     pub pools: Vec<PoolConfig>,
 }
 
@@ -391,6 +521,15 @@ impl RunnerKitConfig {
         }
         if self.github.poll_concurrency == 0 {
             self.github.poll_concurrency = default_poll_concurrency();
+        }
+        if self.dashboard.listen_addr.trim().is_empty() {
+            self.dashboard.listen_addr = default_dashboard_listen_addr();
+        }
+        if self.fleet.heartbeat_interval_secs == 0 {
+            self.fleet.heartbeat_interval_secs = default_fleet_heartbeat_interval_secs();
+        }
+        if self.fleet.node_ttl_secs == 0 {
+            self.fleet.node_ttl_secs = default_fleet_node_ttl_secs();
         }
         for pool in &mut self.pools {
             if pool.platform.is_none() {
@@ -423,6 +562,45 @@ impl RunnerKitConfig {
                 .is_none()
         {
             bail!("github.org is required when github.scope == \"org\"");
+        }
+        if self.fleet.role == FleetRole::Worker {
+            let hub = self
+                .fleet
+                .hub_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if hub.is_none() {
+                bail!("fleet.hub_url is required when fleet.role == \"worker\"");
+            }
+        }
+        if let Some(hub_url) = self
+            .fleet
+            .hub_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !hub_url.starts_with("http://") && !hub_url.starts_with("https://") {
+                bail!("fleet.hub_url must start with http:// or https://");
+            }
+        }
+        if let Some(adv_url) = self
+            .fleet
+            .advertise_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !adv_url.starts_with("http://") && !adv_url.starts_with("https://") {
+                bail!("fleet.advertise_url must start with http:// or https://");
+            }
+        }
+        if self.fleet.heartbeat_interval_secs == 0 {
+            bail!("fleet.heartbeat_interval_secs must be >= 1");
+        }
+        if self.fleet.node_ttl_secs == 0 {
+            bail!("fleet.node_ttl_secs must be >= 1");
         }
         let mut seen_pools = HashSet::new();
         for pool in &self.pools {
@@ -469,6 +647,8 @@ impl RunnerKitConfig {
         Self {
             node: NodeConfig::default(),
             github: GitHubConfig::default(),
+            dashboard: DashboardConfig::default(),
+            fleet: FleetConfig::default(),
             pools: vec![PoolConfig {
                 name: "linux-x64-fast".to_string(),
                 platform: Some(PoolPlatform::Linux),
@@ -662,5 +842,41 @@ toolchain_volume = "rk-toolchain-win-amd64"
         let mut cfg = RunnerKitConfig::default_template();
         let dup = cfg.pools[0].clone();
         assert!(cfg.add_pool(dup).is_err());
+    }
+
+    #[test]
+    fn phase2_dashboard_and_fleet_defaults_and_validation() {
+        let raw = r#"
+[node]
+name = "hub-01"
+
+[dashboard]
+enabled = true
+listen_addr = "0.0.0.0:9080"
+auth_token_env = "RK_DASH_TOKEN"
+
+[fleet]
+role = "hub"
+heartbeat_interval_secs = 2
+node_ttl_secs = 10
+"#;
+        let mut cfg: RunnerKitConfig = toml::from_str(raw).unwrap();
+        cfg.apply_defaults();
+        cfg.validate().unwrap();
+        assert!(cfg.dashboard.enabled);
+        assert_eq!(cfg.dashboard.listen_addr, "0.0.0.0:9080");
+        assert_eq!(cfg.fleet.role, FleetRole::Hub);
+        assert_eq!(cfg.fleet.token_env_name(), DEFAULT_FLEET_TOKEN_ENV);
+
+        let worker_missing_hub = r#"
+[node]
+name = "worker-01"
+
+[fleet]
+role = "worker"
+"#;
+        let mut bad_cfg: RunnerKitConfig = toml::from_str(worker_missing_hub).unwrap();
+        bad_cfg.apply_defaults();
+        assert!(bad_cfg.validate().is_err());
     }
 }

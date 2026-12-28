@@ -76,11 +76,14 @@ pub fn sign_github_payload(secret: &[u8], body: &[u8]) -> String {
     format!("sha256={}", hex::encode(mac))
 }
 
+pub type WakeupCallback = Arc<dyn Fn(QueuedJob) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct WebhookState {
     secret: Arc<Vec<u8>>,
     high_prio_queue: Arc<Mutex<VecDeque<QueuedJob>>>,
     notify: Arc<Notify>,
+    on_queued: Option<WakeupCallback>,
 }
 
 impl WebhookState {
@@ -93,7 +96,13 @@ impl WebhookState {
             secret: Arc::new(secret.into_bytes()),
             high_prio_queue,
             notify,
+            on_queued: None,
         }
+    }
+
+    pub fn with_on_queued(mut self, cb: WakeupCallback) -> Self {
+        self.on_queued = Some(cb);
+        self
     }
 }
 
@@ -196,6 +205,9 @@ async fn handle_github_webhook(
         labels: job.labels,
         html_url: job.html_url,
     };
+    if let Some(cb) = &state.on_queued {
+        cb(queued.clone());
+    }
     state.high_prio_queue.lock().unwrap().push_back(queued);
     state.notify.notify_one();
 

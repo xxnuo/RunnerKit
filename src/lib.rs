@@ -2,6 +2,8 @@ pub mod budget;
 pub mod cache_server;
 pub mod config;
 pub mod control;
+pub mod dashboard;
+pub mod fleet;
 pub mod github;
 pub mod matcher;
 pub mod oskit_runner;

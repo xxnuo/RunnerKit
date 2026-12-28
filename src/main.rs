@@ -2,15 +2,18 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use runnerkit::cache_server::CacheServerState;
 use runnerkit::config::{
-    default_home_dir, PoolConfig, PoolPlatform, RunnerKitConfig, RuntimePaths,
+    default_home_dir, FleetRole, PoolConfig, PoolPlatform, RunnerKitConfig, RuntimePaths,
 };
 use runnerkit::control::ControlClient;
+use runnerkit::dashboard::{dashboard_router, DashboardState, LocalSource, StandaloneControlSource};
+use runnerkit::fleet::{FleetNodeSnapshot, FleetRegistry};
 use runnerkit::scheduler::{self, RunOptions};
 use runnerkit::service;
-use runnerkit::statedb::{JobState, StateDb};
+use runnerkit::statedb::{now_ms, JobState, StateDb};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use tokio::net::TcpListener;
 
 #[derive(Parser)]
 #[command(
@@ -66,6 +69,22 @@ enum Commands {
         once: bool,
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        #[arg(long)]
+        dashboard_listen: Option<String>,
+    },
+    /// Run the standalone Fleet Hub & real-time Web monitoring dashboard
+    Dashboard {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = "127.0.0.1:9080")]
+        listen: String,
+    },
+    /// Query RunnerKit v2 multi-node fleet state from Hub
+    Fleet {
+        #[command(subcommand)]
+        action: FleetCommands,
     },
     /// Show node resource budget, pool slot usage, job counts, and cache hit rate
     Status {
@@ -180,6 +199,21 @@ enum CacheCommands {
         config: Option<PathBuf>,
         #[arg(long)]
         max_gb: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum FleetCommands {
+    /// List registered heterogeneous fleet nodes from Hub
+    Nodes {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        hub: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -373,11 +407,148 @@ async fn main() -> Result<()> {
             config,
             once,
             dry_run,
+            dashboard_listen,
         } => {
             let paths = resolve_paths(home, config)?;
             let cfg = RunnerKitConfig::load(&paths.config_file)?;
-            scheduler::run_daemon(cfg, paths, RunOptions { once, dry_run }).await?;
+            scheduler::run_daemon(
+                cfg,
+                paths,
+                RunOptions {
+                    once,
+                    dry_run,
+                    dashboard_listen,
+                },
+            )
+            .await?;
         }
+        Commands::Dashboard {
+            home,
+            config,
+            listen,
+        } => {
+            let paths = resolve_paths(home, config)?;
+            let cfg_opt = if paths.config_file.exists() {
+                Some(RunnerKitConfig::load(&paths.config_file)?)
+            } else {
+                None
+            };
+            let (node_name, role, ttl_secs, fleet_token, admin_req, admin_tok, local_source) =
+                match cfg_opt {
+                    Some(cfg) => {
+                        let role = if cfg.fleet.role == FleetRole::Standalone {
+                            FleetRole::Hub
+                        } else {
+                            cfg.fleet.role
+                        };
+                        let fleet_token = cfg.fleet.resolve_token();
+                        let (admin_req, admin_tok) = cfg.dashboard.resolved_admin_token();
+                        let ctrl = ControlClient::from_endpoint_str(&cfg.control_endpoint_str(&paths))?;
+                        let local = LocalSource::Control(StandaloneControlSource {
+                            client: ctrl,
+                            role,
+                            advertise_url: cfg.fleet.advertise_url.clone(),
+                        });
+                        (
+                            cfg.node.name,
+                            role,
+                            cfg.fleet.node_ttl_secs,
+                            fleet_token,
+                            admin_req,
+                            admin_tok,
+                            local,
+                        )
+                    }
+                    None => {
+                        let fleet_token = std::env::var("RUNNERKIT_FLEET_TOKEN")
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        (
+                            "runnerkit-hub".to_string(),
+                            FleetRole::Hub,
+                            15,
+                            fleet_token,
+                            false,
+                            None,
+                            LocalSource::None,
+                        )
+                    }
+                };
+            let registry = FleetRegistry::new(node_name.clone(), role, ttl_secs);
+            let state = DashboardState::new(registry, local_source, fleet_token, admin_req, admin_tok);
+            state.refresh_local_snapshot().await;
+            if let Some(snap) = state.registry.find_node(&node_name, now_ms()) {
+                state.registry.set_local_node(snap.payload);
+            }
+            let listener = TcpListener::bind(&listen).await?;
+            let bound = listener.local_addr()?;
+            println!("RunnerKit Dashboard & Fleet Hub listening on http://{bound}");
+            axum::serve(listener, dashboard_router(state))
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await?;
+        }
+        Commands::Fleet { action } => match action {
+            FleetCommands::Nodes {
+                home,
+                config,
+                hub,
+                json,
+            } => {
+                let paths = resolve_paths(home, config)?;
+                let hub_url = if let Some(u) = hub.filter(|s| !s.trim().is_empty()) {
+                    u
+                } else if paths.config_file.exists() {
+                    let cfg = RunnerKitConfig::load(&paths.config_file)?;
+                    cfg.fleet
+                        .hub_url
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("http://{}", cfg.dashboard.listen_addr))
+                } else {
+                    "http://127.0.0.1:9080".to_string()
+                };
+                let url = format!("{}/api/v1/nodes", hub_url.trim_end_matches('/'));
+                let nodes: Vec<FleetNodeSnapshot> = reqwest::Client::new()
+                    .get(&url)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&nodes)?);
+                } else {
+                    println!(
+                        "{:<22} {:<8} {:<10} {:<14} {:<11} {:<16} {}",
+                        "NODE", "HEALTH", "ROLE", "PLATFORM", "VCPU", "MEMORY(MiB)", "POOLS"
+                    );
+                    for n in &nodes {
+                        let pool_names: Vec<String> = n
+                            .payload
+                            .pools
+                            .iter()
+                            .map(|p| format!("{}({}/{})", p.name, p.active_slots, p.max_concurrency))
+                            .collect();
+                        println!(
+                            "{:<22} {:<8} {:<10} {:<14} {:<11} {:<16} {}",
+                            n.payload.node_name,
+                            n.health.as_str(),
+                            n.payload.role.as_str(),
+                            format!("{}/{}", n.payload.host_os, n.payload.host_arch),
+                            format!("{}/{}", n.payload.budget.allocated_vcpus, n.payload.budget.max_vcpus),
+                            format!(
+                                "{}/{}",
+                                n.payload.budget.allocated_memory_mib,
+                                n.payload.budget.max_memory_mib
+                            ),
+                            pool_names.join(",")
+                        );
+                    }
+                }
+            }
+        },
         Commands::Status { home, config, json } => {
             let paths = resolve_paths(home, config)?;
             let client = control_client_for(&paths)?;

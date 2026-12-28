@@ -382,6 +382,8 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
             webhook_listen_addr: None,
             webhook_secret_env: None,
         },
+        dashboard: Default::default(),
+        fleet: Default::default(),
         pools: vec![PoolConfig {
             name: "linux-fast".to_string(),
             platform: Some(PoolPlatform::Linux),
@@ -420,6 +422,7 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
         RunOptions {
             once: false,
             dry_run: false,
+            dashboard_listen: None,
         },
         Some(gh_client),
         Some(probe),
@@ -537,7 +540,7 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
     // Simulate low host memory (< 2048 + 1024) when 101 finishes so 102 stays blocked by HostMemoryLow!
     *avail_mem.lock().unwrap() = 2000;
     let gate_101 = mock_oskit.job_gate.lock().unwrap()["101"].clone();
-    let _ = gate_101.send(true);
+    gate_101.send_replace(true);
 
     let logs_101 = tokio::time::timeout(Duration::from_secs(5), log_reader)
         .await
@@ -572,7 +575,7 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
     // Finish job 102 and clear mock GitHub queue so idle ETag polling also gets exercised.
     mock_gh.queued_jobs.lock().unwrap().clear();
     let gate_102 = mock_oskit.job_gate.lock().unwrap()["102"].clone();
-    let _ = gate_102.send(true);
+    gate_102.send_replace(true);
 
     wait_until(Duration::from_secs(5), || {
         mock_oskit.removed_ids.lock().unwrap().contains(&"vm-2".to_string())

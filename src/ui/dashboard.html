@@ -1,0 +1,1052 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RunnerKit v2 集群监控面板</title>
+<style>
+:root{
+  --bg:#0F1419; --rail:#131920; --surface:#171E26; --sunk:#0B0F13;
+  --line:#26303A; --line-2:#1B232C; --stroke:#3A4652;
+  --ink:#F6F2EA; --text-2:#C9CDD2; --muted:#9AA3AE;
+  --ember:#E0B420; --lid:#F2CF5B; --ember-text:#E8C04A; --ember-deep:#CC9A0C;
+  --moss:#5CC99A; --bad:#F28B82; --primary:#0D6EFD; --primary-hover:#0B5ED7;
+  --f-text:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;
+  --f-display:"Segoe UI Variable Display","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;
+  --f-mono:"Cascadia Mono",Consolas,monospace;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg)}
+body{color:var(--ink);font:14px/1.45 var(--f-text);overflow:hidden;-webkit-font-smoothing:antialiased}
+[hidden]{display:none !important}
+:focus{outline:none}
+:focus-visible{outline:2px solid var(--lid);outline-offset:2px;border-radius:4px}
+.mono{font-family:var(--f-mono)}
+
+.app{display:flex;height:100vh;min-height:0}
+
+/* 左侧固定导航栏 */
+.rail{
+  width:260px;flex:none;padding:26px 20px;background:var(--rail);
+  border-right:1px solid var(--line-2);display:flex;flex-direction:column;gap:22px;overflow-y:auto;
+}
+.brand{display:flex;align-items:center;gap:11px}
+.brand-t{display:flex;flex-direction:column;gap:2px}
+.brand-name{font:700 20px/1 var(--f-display);letter-spacing:-.01em;color:var(--ink)}
+.brand-sub{font:500 11.5px/1 var(--f-mono);color:var(--muted)}
+
+.stream-pill{
+  display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:9999px;
+  border:1px solid var(--line);background:var(--surface);font-size:12.5px;color:var(--text-2);
+}
+.dot{width:8px;height:8px;border-radius:9999px;flex:none;background:var(--muted)}
+.dot.ok{background:var(--moss);box-shadow:0 0 0 3px rgba(92,201,154,.18)}
+.dot.warn{background:var(--ember);box-shadow:0 0 0 3px rgba(224,180,32,.2)}
+.dot.bad{background:var(--bad);box-shadow:0 0 0 3px rgba(242,139,130,.18)}
+
+.nav{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+.nav-btn{
+  width:100%;display:flex;align-items:center;gap:11px;padding:10px 12px;border-radius:8px;
+  border:1px solid transparent;background:transparent;color:var(--text-2);
+  font:500 14px/1.2 var(--f-text);cursor:pointer;text-align:left;transition:background .15s,border-color .15s,color .15s;
+}
+.nav-btn svg{width:17px;height:17px;flex:none;color:var(--muted);transition:color .15s}
+.nav-btn:hover{background:var(--line-2);color:var(--ink)}
+.nav-btn.active{
+  background:rgba(224,180,32,.10);border-color:rgba(224,180,32,.40);
+  color:var(--ink);font-weight:600;
+}
+.nav-btn.active svg{color:var(--ember-text)}
+
+.rail-foot{
+  margin-top:auto;padding-top:16px;border-top:1px solid var(--line-2);
+  display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted);
+}
+.rail-meta{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.role-tag{
+  display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;
+  border:1px solid var(--stroke);background:var(--surface);color:var(--ember-text);
+  font:600 11px/1.3 var(--f-mono);
+}
+
+/* 主视图区域 */
+main{flex:1;min-width:0;padding:28px 34px 36px;overflow-y:auto;display:flex;flex-direction:column;gap:20px}
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.eyebrow{font-size:11.5px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--ember-text)}
+h1{margin:4px 0 0;font:700 26px/1.15 var(--f-display);color:var(--ink)}
+.page-sub{margin:4px 0 0;font-size:13px;color:var(--muted)}
+.head-actions{display:flex;align-items:center;gap:10px}
+
+.btn{
+  height:34px;padding:0 14px;border-radius:6px;border:1px solid var(--line);
+  background:var(--surface);color:var(--ink);font:500 13px var(--f-text);
+  cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;
+}
+.btn:hover{background:var(--line-2);border-color:var(--stroke)}
+.btn:active{background:var(--line)}
+.btn.primary{border:0;background:var(--primary);color:#fff;font-weight:600}
+.btn.primary:hover{background:var(--primary-hover)}
+.btn.ember{border-color:rgba(224,180,32,.5);background:rgba(224,180,32,.14);color:var(--ember-text);font-weight:600}
+.btn.ember:hover{background:rgba(224,180,32,.22)}
+.btn.sm{height:28px;padding:0 10px;font-size:12px}
+.btn svg{width:14px;height:14px;flex:none}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+
+/* 卡片与网格 */
+.kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+.kpi{
+  border-radius:14px;background:var(--surface);border:1px solid var(--line);
+  padding:18px 20px;display:flex;flex-direction:column;gap:10px;min-width:0;
+}
+.kpi-label{font-size:12.5px;color:var(--muted);font-weight:500}
+.kpi-val{font:600 28px/1.1 var(--f-mono);color:var(--ink);letter-spacing:-.02em}
+.kpi-val.sm{font-size:22px}
+.kpi-foot{font-size:12px;color:var(--text-2);display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.kpi-row{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+
+.meter{display:flex;flex-direction:column;gap:5px}
+.meter-head{display:flex;align-items:center;justify-content:space-between;font:12px var(--f-mono);color:var(--text-2)}
+.bar{height:8px;border-radius:9999px;background:var(--line);overflow:hidden;position:relative}
+.bar.lg{height:12px}
+.fill{height:100%;width:0;border-radius:9999px;background:linear-gradient(90deg,var(--ember-deep),var(--ember));transition:width .25s ease-out}
+.fill.moss{background:linear-gradient(90deg,#3E9F79,var(--moss))}
+.fill.bad{background:var(--bad)}
+
+.card{border-radius:14px;background:var(--surface);border:1px solid var(--line);padding:18px 20px;display:flex;flex-direction:column;gap:14px;min-width:0}
+.card-h{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.card-t{font:600 15px/1.2 var(--f-display);color:var(--ink)}
+.card-s{font-size:12px;color:var(--muted)}
+
+.plat-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px}
+.plat-card{
+  border-radius:10px;border:1px solid var(--line);background:var(--rail);
+  padding:12px 14px;display:flex;flex-direction:column;gap:6px;
+}
+.plat-name{font:600 13px var(--f-mono);color:var(--ink)}
+.plat-meta{font:12px var(--f-mono);color:var(--muted);display:flex;justify-content:space-between;gap:8px}
+
+/* 表格 */
+.table-wrap{overflow-x:auto;border-radius:10px;border:1px solid var(--line)}
+table{width:100%;border-collapse:collapse;font-size:13px;background:var(--surface)}
+th{
+  text-align:left;padding:10px 12px;font-size:11.5px;font-weight:600;letter-spacing:.04em;
+  text-transform:uppercase;color:var(--muted);background:var(--rail);border-bottom:1px solid var(--line);white-space:nowrap;
+}
+td{padding:10px 12px;border-bottom:1px solid var(--line-2);color:var(--text-2);vertical-align:middle}
+tr:last-child td{border-bottom:0}
+tr.clickable{cursor:pointer}
+tr.clickable:hover td{background:rgba(255,255,255,.025)}
+.empty{padding:26px;text-align:center;color:var(--muted);font-size:13px}
+
+/* 状态徽章与标签 */
+.pill{
+  display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:9999px;
+  font:600 11.5px/1.4 var(--f-text);border:1px solid var(--line);background:var(--rail);color:var(--text-2);white-space:nowrap;
+}
+.pill.ok{border-color:rgba(92,201,154,.45);background:rgba(92,201,154,.10);color:var(--moss)}
+.pill.warn{border-color:rgba(224,180,32,.45);background:rgba(224,180,32,.10);color:var(--ember-text)}
+.pill.bad{border-color:rgba(242,139,130,.45);background:rgba(242,139,130,.10);color:var(--bad)}
+.chips{display:flex;flex-wrap:wrap;gap:4px}
+.chip{
+  display:inline-flex;align-items:center;padding:1px 7px;border-radius:5px;
+  background:var(--line-2);border:1px solid var(--line);color:var(--text-2);
+  font:11.5px/1.5 var(--f-mono);
+}
+
+/* 节点卡片列表 */
+.node-list{display:flex;flex-direction:column;gap:14px}
+.node-card{border-radius:14px;background:var(--surface);border:1px solid var(--line);padding:18px 20px;display:flex;flex-direction:column;gap:16px}
+.node-top{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.node-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.node-name{font:700 17px/1.2 var(--f-mono);color:var(--ink)}
+.node-sub{font-size:12px;color:var(--muted);margin-top:4px}
+.node-meters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+
+/* 筛选条与表单 */
+.filters{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.input,.select{
+  height:34px;padding:0 11px;border-radius:6px;border:1px solid var(--line);
+  background:var(--sunk);color:var(--ink);font:13px var(--f-text);
+}
+.input:focus,.select:focus{border-color:var(--ember)}
+.input.mono{font-family:var(--f-mono)}
+.field{display:flex;flex-direction:column;gap:5px}
+.field label{font-size:12px;color:var(--muted)}
+.prune-row{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap}
+.notice{
+  padding:10px 14px;border-radius:8px;border:1px solid var(--line);background:var(--rail);
+  font-size:13px;color:var(--text-2);
+}
+.notice.ok{border-color:rgba(92,201,154,.45);background:rgba(92,201,154,.08);color:var(--moss)}
+.notice.bad{border-color:rgba(242,139,130,.45);background:rgba(242,139,130,.08);color:var(--bad)}
+
+/* 右侧滑出式实时黑底等宽终端抽屉 */
+.drawer-mask{
+  position:fixed;inset:0;background:rgba(4,7,10,.62);z-index:40;
+  opacity:0;pointer-events:none;transition:opacity .18s ease;
+}
+.drawer-mask.open{opacity:1;pointer-events:auto}
+.drawer{
+  position:fixed;top:0;right:0;bottom:0;width:min(700px,100vw);z-index:50;
+  background:var(--rail);border-left:1px solid var(--line);
+  display:flex;flex-direction:column;transform:translateX(100%);transition:transform .2s ease;
+  box-shadow:-16px 0 40px rgba(0,0,0,.45);
+}
+.drawer.open{transform:translateX(0)}
+.drawer-head{
+  padding:16px 20px;border-bottom:1px solid var(--line);display:flex;align-items:flex-start;justify-content:space-between;gap:12px;
+}
+.drawer-title{font:700 16px/1.2 var(--f-mono);color:var(--ink)}
+.drawer-meta{font-size:12px;color:var(--muted);margin-top:4px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.drawer-tools{
+  padding:10px 20px;border-bottom:1px solid var(--line-2);background:var(--surface);
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+}
+.check{display:inline-flex;align-items:center;gap:7px;font-size:12.5px;color:var(--text-2);cursor:pointer}
+.check input{width:14px;height:14px;accent-color:var(--ember);margin:0}
+.console-body{
+  flex:1;min-height:0;margin:0;padding:16px 20px;background:var(--sunk);
+  font:12.5px/1.6 var(--f-mono);color:var(--text-2);overflow:auto;
+  white-space:pre-wrap;word-break:break-word;
+}
+.console-line.err{color:var(--bad)}
+.console-line.sys{color:var(--ember-text)}
+.drawer-foot{padding:10px 20px;border-top:1px solid var(--line);font:12px var(--f-mono);color:var(--muted);display:flex;justify-content:space-between;gap:12px}
+
+.view{display:flex;flex-direction:column;gap:18px}
+@media (max-width:1180px){.kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.node-meters{grid-template-columns:1fr}}
+@media (max-width:860px){
+  .app{flex-direction:column;overflow:auto;height:auto;min-height:100vh}
+  body{overflow:auto}
+  .rail{width:100%;border-right:0;border-bottom:1px solid var(--line-2);padding:16px}
+  main{padding:20px 16px 32px}
+  .kpi-grid{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="rail" aria-label="主导航">
+    <div class="brand">
+      <svg viewBox="0 0 40 40" width="34" height="34" aria-hidden="true" focusable="false">
+        <defs><clipPath id="rk-clip"><rect x="4" y="4" width="32" height="32" rx="9"/></clipPath></defs>
+        <rect x="4" y="4" width="32" height="32" rx="9" fill="#E0B420"/>
+        <rect x="0" y="0" width="40" height="14" fill="#F2CF5B" clip-path="url(#rk-clip)"/>
+        <path d="M13 15h8.5a4.5 4.5 0 0 1 0 9H17v6h-4V15zm4 3.5v2.5h4.2a1.25 1.25 0 0 0 0-2.5H17z" fill="#0F1419"/>
+        <path d="M21 23l5.5 7h-4.6l-5-7H21z" fill="#0F1419"/>
+      </svg>
+      <div class="brand-t">
+        <span class="brand-name">RunnerKit</span>
+        <span class="brand-sub">v2 控制中心</span>
+      </div>
+    </div>
+
+    <div class="stream-pill" id="streamStatus" role="status">
+      <span class="dot warn" id="streamDot"></span>
+      <span id="streamText">连接中</span>
+    </div>
+
+    <ul class="nav" role="tablist">
+      <li>
+        <button type="button" class="nav-btn active" data-view="overview" role="tab" aria-selected="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>集群总览</span>
+        </button>
+      </li>
+      <li>
+        <button type="button" class="nav-btn" data-view="nodes" role="tab" aria-selected="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><line x1="7" y1="7" x2="7.01" y2="7"/><line x1="7" y1="17" x2="7.01" y2="17"/></svg>
+          <span>算力节点与构建池</span>
+        </button>
+      </li>
+      <li>
+        <button type="button" class="nav-btn" data-view="jobs" role="tab" aria-selected="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          <span>构建任务与终端</span>
+        </button>
+      </li>
+      <li>
+        <button type="button" class="nav-btn" data-view="cache" role="tab" aria-selected="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+          <span>双层缓存中心</span>
+        </button>
+      </li>
+    </ul>
+
+    <div class="rail-foot">
+      <div class="rail-meta">
+        <span id="hubNodeLabel" class="mono">--</span>
+        <span class="role-tag" id="hubRoleLabel">--</span>
+      </div>
+      <div class="rail-meta">
+        <span id="versionLabel" class="mono">v0.2.0</span>
+        <span id="updatedLabel" class="mono">--:--:--</span>
+      </div>
+    </div>
+  </aside>
+
+  <main>
+    <header class="page-head">
+      <div>
+        <div class="eyebrow" id="pageEyebrow">FLEET TELEMETRY</div>
+        <h1 id="pageTitle">集群总览</h1>
+        <p class="page-sub" id="pageSub">实时聚合多机异构节点算力水位、热启动延迟与任务状态</p>
+      </div>
+      <div class="head-actions">
+        <button type="button" class="btn" id="refreshBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          <span>立即刷新</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 视图 1：集群总览 -->
+    <section id="view-overview" class="view">
+      <div class="kpi-grid">
+        <article class="kpi">
+          <div class="kpi-label">在线算力节点</div>
+          <div class="kpi-val" id="kpiNodes">0 / 0</div>
+          <div class="kpi-foot" id="kpiNodePlatforms">等待节点上报</div>
+        </article>
+        <article class="kpi">
+          <div class="kpi-label">集群 CPU / 内存负载</div>
+          <div class="meter">
+            <div class="meter-head"><span>vCPU</span><span id="kpiCpuText">0 / 0</span></div>
+            <div class="bar"><div class="fill" id="kpiCpuBar"></div></div>
+          </div>
+          <div class="meter">
+            <div class="meter-head"><span>内存</span><span id="kpiMemText">0 / 0 MiB</span></div>
+            <div class="bar"><div class="fill moss" id="kpiMemBar"></div></div>
+          </div>
+        </article>
+        <article class="kpi">
+          <div class="kpi-label">活跃 / 累计构建任务</div>
+          <div class="kpi-val" id="kpiJobs">0</div>
+          <div class="kpi-foot" id="kpiJobStats">累计 0 · 完成 0 · 失败 0</div>
+        </article>
+        <article class="kpi">
+          <div class="kpi-label">VM 热启动中位数 (P50) 与缓存命中率</div>
+          <div class="kpi-row">
+            <span class="kpi-val sm" id="kpiBootP50">--</span>
+            <span class="kpi-val sm" style="color:var(--moss)" id="kpiHitRate">0.0%</span>
+          </div>
+          <div class="kpi-foot" id="kpiBootMeta">P95: -- · 节省流量: 0 B</div>
+        </article>
+      </div>
+
+      <section class="card">
+        <div class="card-h">
+          <div>
+            <div class="card-t">异构平台覆盖矩阵</div>
+            <div class="card-s">按 OCI OS/Arch 汇总在线节点、构建池与并发槽位</div>
+          </div>
+        </div>
+        <div class="plat-grid" id="platformMatrix"><div class="empty">暂无平台数据</div></div>
+      </section>
+
+      <section class="card">
+        <div class="card-h">
+          <div>
+            <div class="card-t">最近构建任务</div>
+            <div class="card-s">点击任意任务行打开右侧实时终端抽屉查看 VM 输出流</div>
+          </div>
+          <button type="button" class="btn sm" id="gotoJobsBtn">查看全部任务</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>任务 ID</th>
+                <th>节点</th>
+                <th>构建池</th>
+                <th>仓库与作业</th>
+                <th>状态</th>
+                <th>热启动</th>
+                <th>总耗时</th>
+              </tr>
+            </thead>
+            <tbody id="overviewJobsBody"><tr><td colspan="7" class="empty">暂无构建任务</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <!-- 视图 2：算力节点与构建池 -->
+    <section id="view-nodes" class="view" hidden>
+      <div class="node-list" id="nodesContainer"><div class="card"><div class="empty">暂无已注册节点</div></div></div>
+    </section>
+
+    <!-- 视图 3：构建任务与终端 -->
+    <section id="view-jobs" class="view" hidden>
+      <section class="card">
+        <div class="card-h">
+          <div class="filters">
+            <select class="select" id="jobNodeFilter" aria-label="筛选节点">
+              <option value="">全部节点</option>
+            </select>
+            <select class="select" id="jobStatusFilter" aria-label="筛选状态">
+              <option value="">全部状态</option>
+              <option value="running">运行中</option>
+              <option value="dispatched">已派发</option>
+              <option value="waiting_slot">等待槽位</option>
+              <option value="retrying">重试中</option>
+              <option value="completed">已完成</option>
+              <option value="failed">失败</option>
+            </select>
+            <input type="search" class="input" id="jobSearchInput" placeholder="搜索仓库 / 作业名 / ID">
+          </div>
+          <span class="card-s mono" id="jobCountLabel">0 条记录</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>任务 ID</th>
+                <th>仓库 / 作业</th>
+                <th>节点</th>
+                <th>构建池</th>
+                <th>状态</th>
+                <th>排队耗时</th>
+                <th>VM 启动</th>
+                <th>总耗时</th>
+                <th>退出码</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="jobsTableBody"><tr><td colspan="10" class="empty">暂无任务记录</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <!-- 视图 4：双层缓存中心 -->
+    <section id="view-cache" class="view" hidden>
+      <div class="kpi-grid">
+        <article class="kpi">
+          <div class="kpi-label">缓存条目数</div>
+          <div class="kpi-val" id="cacheEntries">0</div>
+          <div class="kpi-foot">跨节点 L2 actions/cache 汇总</div>
+        </article>
+        <article class="kpi">
+          <div class="kpi-label">命中次数</div>
+          <div class="kpi-val" style="color:var(--moss)" id="cacheHits">0</div>
+          <div class="kpi-foot" id="cacheHitRateFoot">命中率 0.0%</div>
+        </article>
+        <article class="kpi">
+          <div class="kpi-label">未命中次数</div>
+          <div class="kpi-val" id="cacheMisses">0</div>
+          <div class="kpi-foot">精确键与前缀键均未命中</div>
+        </article>
+        <article class="kpi">
+          <div class="kpi-label">累计节省传输字节数</div>
+          <div class="kpi-val sm" style="color:var(--ember-text)" id="cacheServed">0 B</div>
+          <div class="kpi-foot" id="cacheStoredFoot">累计写入 0 B</div>
+        </article>
+      </div>
+
+      <section class="card">
+        <div class="card-h">
+          <div>
+            <div class="card-t">L2 actions/cache 全局配额水位</div>
+            <div class="card-s mono" id="cacheQuotaText">0 B / 0 B (0.0%)</div>
+          </div>
+        </div>
+        <div class="bar lg"><div class="fill" id="cacheQuotaBar"></div></div>
+      </section>
+
+      <section class="card">
+        <div class="card-h">
+          <div>
+            <div class="card-t">在线缓存清理</div>
+            <div class="card-s">向当前 Hub / 本机节点的 L2 缓存执行 LRU 淘汰；若启用了管理令牌请在下方填写</div>
+          </div>
+        </div>
+        <div class="prune-row">
+          <div class="field">
+            <label for="pruneMaxGb">目标保留上限 (GiB，留空按配置配额)</label>
+            <input type="number" min="0" step="1" class="input mono" id="pruneMaxGb" placeholder="例如 20">
+          </div>
+          <div class="field" style="flex:1;min-width:220px">
+            <label for="pruneToken">管理令牌 (可选，Bearer / X-RunnerKit-Token)</label>
+            <input type="password" class="input mono" id="pruneToken" autocomplete="off" placeholder="输入 auth_token_env 对应令牌">
+          </div>
+          <button type="button" class="btn ember" id="pruneBtn">清理过期缓存</button>
+        </div>
+        <div class="notice" id="pruneNotice" hidden></div>
+      </section>
+
+      <section class="card">
+        <div class="card-h">
+          <div class="card-t">各节点缓存明细</div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>节点</th>
+                <th>健康状态</th>
+                <th>条目数</th>
+                <th>已用空间</th>
+                <th>配额上限</th>
+                <th>命中 / 未命中</th>
+                <th>命中率</th>
+                <th>节省流量</th>
+              </tr>
+            </thead>
+            <tbody id="cacheNodesBody"><tr><td colspan="8" class="empty">暂无缓存节点数据</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+  </main>
+</div>
+
+<!-- 右侧实时终端抽屉 -->
+<div class="drawer-mask" id="drawerMask"></div>
+<aside class="drawer" id="logDrawer" aria-label="实时构建终端" aria-hidden="true">
+  <div class="drawer-head">
+    <div>
+      <div class="drawer-title" id="drawerTitle">任务日志</div>
+      <div class="drawer-meta">
+        <span class="pill" id="drawerStatePill"><span class="dot"></span><span id="drawerStateText">未连接</span></span>
+        <span class="mono" id="drawerMetaText">--</span>
+      </div>
+    </div>
+    <button type="button" class="btn sm" id="drawerCloseBtn">关闭</button>
+  </div>
+  <div class="drawer-tools">
+    <label class="check"><input type="checkbox" id="autoScrollCheck" checked><span>自动滚底</span></label>
+    <div style="display:flex;gap:8px">
+      <button type="button" class="btn sm" id="copyLogBtn">复制日志</button>
+      <button type="button" class="btn sm" id="clearLogBtn">清空视图</button>
+    </div>
+  </div>
+  <pre class="console-body" id="consoleBody"></pre>
+  <div class="drawer-foot">
+    <span id="consoleLineCount">0 行</span>
+    <span id="consoleStreamInfo">EventSource 就绪</span>
+  </div>
+</aside>
+
+<script>
+(function () {
+  'use strict';
+
+  var VIEW_META = {
+    overview: { eyebrow: 'FLEET TELEMETRY', title: '集群总览', sub: '实时聚合多机异构节点算力水位、热启动延迟与任务状态' },
+    nodes: { eyebrow: 'NODES & POOLS', title: '算力节点与构建池', sub: '查看各闲置设备 CPU/内存实时水位、Pool 标签组与热快照状态' },
+    jobs: { eyebrow: 'JOBS & CONSOLE', title: '构建任务与终端', sub: '按节点、状态筛选跨节点任务，点击任意行实时追踪 VM 输出' },
+    cache: { eyebrow: 'DUAL-LAYER CACHE', title: '双层缓存中心', sub: 'L2 actions/cache 全局配额、命中率、流量节省与在线清理' }
+  };
+
+  var state = {
+    view: 'overview',
+    overview: null,
+    jobs: [],
+    eventSource: null,
+    logSource: null,
+    logLines: [],
+    activeLog: null
+  };
+
+  var esc = function (s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  };
+
+  function fmtBytes(b) {
+    var n = Number(b || 0);
+    if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GiB';
+    if (n >= 1048576) return (n / 1048576).toFixed(2) + ' MiB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KiB';
+    return n + ' B';
+  }
+
+  function fmtMs(v) {
+    if (v == null) return '--';
+    var n = Number(v);
+    if (n >= 60000) return (n / 60000).toFixed(1) + ' min';
+    if (n >= 1000) return (n / 1000).toFixed(2) + ' s';
+    return Math.round(n) + ' ms';
+  }
+
+  function fmtAgo(ts) {
+    if (!ts) return '--';
+    var d = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (d < 2) return '刚刚';
+    if (d < 60) return d + ' 秒前';
+    if (d < 3600) return Math.floor(d / 60) + ' 分钟前';
+    return Math.floor(d / 3600) + ' 小时前';
+  }
+
+  function roleText(role) {
+    if (role === 'hub') return '集群中心 Hub';
+    if (role === 'worker') return '计算节点 Worker';
+    return '单机模式';
+  }
+
+  function healthBadge(health) {
+    if (health === 'online') return '<span class="pill ok"><span class="dot ok"></span>在线</span>';
+    if (health === 'stale') return '<span class="pill warn"><span class="dot warn"></span>延迟</span>';
+    return '<span class="pill bad"><span class="dot bad"></span>离线</span>';
+  }
+
+  function jobStatusBadge(status) {
+    var map = {
+      running: ['warn', '运行中'],
+      dispatched: ['warn', '已派发'],
+      waiting_slot: ['warn', '等待槽位'],
+      retrying: ['warn', '重试中'],
+      queued: ['', '排队中'],
+      completed: ['ok', '已完成'],
+      failed: ['bad', '失败']
+    };
+    var item = map[status] || ['', status || '未知'];
+    var dotCls = item[0] ? ' ' + item[0] : '';
+    return '<span class="pill' + dotCls + '"><span class="dot' + dotCls + '"></span>' + esc(item[1]) + '</span>';
+  }
+
+  function pct(used, total) {
+    if (!total || total <= 0) return 0;
+    return Math.max(0, Math.min(100, (used / total) * 100));
+  }
+
+  function setBar(el, used, total) {
+    var p = pct(used, total);
+    el.style.width = p.toFixed(1) + '%';
+    el.classList.toggle('bad', p >= 90);
+  }
+
+  function setStreamState(kind, text) {
+    var dot = document.getElementById('streamDot');
+    dot.className = 'dot ' + kind;
+    document.getElementById('streamText').textContent = text;
+  }
+
+  function switchView(view) {
+    state.view = view;
+    var meta = VIEW_META[view] || VIEW_META.overview;
+    document.getElementById('pageEyebrow').textContent = meta.eyebrow;
+    document.getElementById('pageTitle').textContent = meta.title;
+    document.getElementById('pageSub').textContent = meta.sub;
+    document.querySelectorAll('.nav-btn').forEach(function (btn) {
+      var active = btn.getAttribute('data-view') === view;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    Object.keys(VIEW_META).forEach(function (k) {
+      document.getElementById('view-' + k).hidden = k !== view;
+    });
+    if (view === 'jobs') fetchJobs();
+  }
+
+  function renderOverview(ov) {
+    if (!ov) return;
+    var sum = ov.summary || {};
+    var cache = ov.cache || {};
+
+    document.getElementById('hubNodeLabel').textContent = ov.hub_node || '--';
+    document.getElementById('hubRoleLabel').textContent = roleText(ov.hub_role);
+    document.getElementById('versionLabel').textContent = 'v' + (ov.version || '0.2.0');
+    document.getElementById('updatedLabel').textContent = new Date(ov.generated_at_ms || Date.now()).toLocaleTimeString('zh-CN', { hour12: false });
+
+    document.getElementById('kpiNodes').textContent = (sum.online_nodes || 0) + ' / ' + (sum.total_nodes || 0);
+    var plats = sum.platforms || [];
+    document.getElementById('kpiNodePlatforms').innerHTML = plats.length
+      ? plats.map(function (p) { return '<span class="chip">' + esc(p.platform) + '</span>'; }).join('')
+      : '等待节点上报';
+
+    document.getElementById('kpiCpuText').textContent = (sum.allocated_vcpus || 0) + ' / ' + (sum.total_vcpus || 0);
+    setBar(document.getElementById('kpiCpuBar'), sum.allocated_vcpus || 0, sum.total_vcpus || 0);
+    document.getElementById('kpiMemText').textContent = (sum.allocated_memory_mib || 0) + ' / ' + (sum.total_memory_mib || 0) + ' MiB';
+    setBar(document.getElementById('kpiMemBar'), sum.allocated_memory_mib || 0, sum.total_memory_mib || 0);
+
+    document.getElementById('kpiJobs').textContent = String(sum.active_vms || 0);
+    document.getElementById('kpiJobStats').textContent =
+      '累计 ' + (sum.total_jobs || 0) + ' · 完成 ' + (sum.completed_jobs || 0) + ' · 失败 ' + (sum.failed_jobs || 0) +
+      (sum.waiting_jobs ? ' · 等待 ' + sum.waiting_jobs : '');
+
+    document.getElementById('kpiBootP50').textContent = fmtMs(sum.vm_boot_p50_ms);
+    document.getElementById('kpiHitRate').textContent = ((cache.hit_rate || 0) * 100).toFixed(1) + '%';
+    document.getElementById('kpiBootMeta').textContent = 'P95: ' + fmtMs(sum.vm_boot_p95_ms) + ' · 节省流量: ' + fmtBytes(cache.bytes_served || 0);
+
+    var matrix = document.getElementById('platformMatrix');
+    if (!plats.length) {
+      matrix.innerHTML = '<div class="empty">暂无平台数据</div>';
+    } else {
+      matrix.innerHTML = plats.map(function (p) {
+        return '<div class="plat-card">' +
+          '<div class="plat-name">' + esc(p.platform) + '</div>' +
+          '<div class="plat-meta"><span>节点 ' + p.node_count + ' · 池 ' + p.pool_count + '</span><span>槽位 ' + p.active_slots + '/' + p.max_concurrency + '</span></div>' +
+          '<div class="bar"><div class="fill" style="width:' + pct(p.active_slots, p.max_concurrency).toFixed(1) + '%"></div></div>' +
+        '</div>';
+      }).join('');
+    }
+
+    var recent = ov.recent_jobs || [];
+    var tbody = document.getElementById('overviewJobsBody');
+    if (!recent.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty">暂无构建任务</td></tr>';
+    } else {
+      tbody.innerHTML = recent.slice(0, 12).map(function (j) {
+        return '<tr class="clickable" data-node="' + esc(j.node_name) + '" data-job="' + esc(j.job_id) + '" data-repo="' + esc(j.repo) + '" data-name="' + esc(j.name) + '">' +
+          '<td class="mono">#' + esc(j.job_id) + '</td>' +
+          '<td class="mono">' + esc(j.node_name) + '</td>' +
+          '<td class="mono">' + esc(j.pool) + '</td>' +
+          '<td><div>' + esc(j.repo) + '</div><div style="font-size:12px;color:var(--muted)">' + esc(j.name) + '</div></td>' +
+          '<td>' + jobStatusBadge(j.status) + '</td>' +
+          '<td class="mono">' + fmtMs(j.vm_boot_ms) + '</td>' +
+          '<td class="mono">' + fmtMs(j.duration_ms) + '</td>' +
+        '</tr>';
+      }).join('');
+    }
+
+    renderNodes(ov.nodes || []);
+    renderCache(cache);
+    syncNodeFilter(ov.nodes || []);
+  }
+
+  function renderNodes(nodes) {
+    var box = document.getElementById('nodesContainer');
+    if (!nodes.length) {
+      box.innerHTML = '<div class="card"><div class="empty">暂无已注册节点</div></div>';
+      return;
+    }
+    box.innerHTML = nodes.map(function (n) {
+      var b = n.budget || {};
+      var c = n.cache || {};
+      var pools = n.pools || [];
+      var cpuPct = pct(b.allocated_vcpus || 0, b.max_vcpus || 0).toFixed(1);
+      var memPct = pct(b.allocated_memory_mib || 0, b.max_memory_mib || 0).toFixed(1);
+      var cachePct = pct(c.total_bytes || 0, c.max_bytes || 0).toFixed(1);
+      var poolRows = pools.length
+        ? pools.map(function (p) {
+            var sp = pct(p.active_slots || 0, p.max_concurrency || 0).toFixed(1);
+            var warm = p.auto_warmup
+              ? '<span class="pill ok"><span class="dot ok"></span>热快照就绪</span>'
+              : '<span class="pill"><span class="dot"></span>按需冷启</span>';
+            return '<tr>' +
+              '<td class="mono">' + esc(p.name) + '</td>' +
+              '<td class="mono">' + esc(p.oci_platform || p.platform) + '</td>' +
+              '<td><div class="chips">' + (p.labels || []).map(function (l) { return '<span class="chip">' + esc(l) + '</span>'; }).join('') + '</div></td>' +
+              '<td class="mono" style="min-width:120px"><div>' + p.active_slots + ' / ' + p.max_concurrency + '</div><div class="bar" style="margin-top:4px"><div class="fill" style="width:' + sp + '%"></div></div></td>' +
+              '<td class="mono">' + p.cpus + 'c / ' + p.memory_mib + ' MiB</td>' +
+              '<td class="mono">' + esc(p.toolchain_volume) + '</td>' +
+              '<td>' + warm + '</td>' +
+            '</tr>';
+          }).join('')
+        : '<tr><td colspan="7" class="empty">该节点未配置构建池（纯调度角色）</td></tr>';
+
+      return '<article class="node-card">' +
+        '<div class="node-top">' +
+          '<div>' +
+            '<div class="node-title">' +
+              '<span class="node-name">' + esc(n.node_name) + '</span>' +
+              healthBadge(n.health) +
+              '<span class="chip">' + esc(n.host_os) + '/' + esc(n.host_arch) + '</span>' +
+              '<span class="role-tag">' + esc(roleText(n.role)) + '</span>' +
+            '</div>' +
+            '<div class="node-sub mono">最后心跳: ' + esc(n.is_local ? '本机实时' : fmtAgo(n.last_heartbeat_ms)) +
+              ' · 运行时长: ' + (n.uptime_secs || 0) + 's · 版本: v' + esc(n.version || '0.2.0') +
+              (n.advertise_url ? ' · 地址: ' + esc(n.advertise_url) : '') + '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="node-meters">' +
+          '<div class="meter"><div class="meter-head"><span>vCPU 预算</span><span>' + (b.allocated_vcpus || 0) + ' / ' + (b.max_vcpus || 0) + '</span></div><div class="bar"><div class="fill" style="width:' + cpuPct + '%"></div></div></div>' +
+          '<div class="meter"><div class="meter-head"><span>内存预算</span><span>' + (b.allocated_memory_mib || 0) + ' / ' + (b.max_memory_mib || 0) + ' MiB</span></div><div class="bar"><div class="fill moss" style="width:' + memPct + '%"></div></div></div>' +
+          '<div class="meter"><div class="meter-head"><span>L2 缓存</span><span>' + fmtBytes(c.total_bytes || 0) + ' / ' + fmtBytes(c.max_bytes || 0) + '</span></div><div class="bar"><div class="fill" style="width:' + cachePct + '%"></div></div></div>' +
+        '</div>' +
+        '<div class="table-wrap"><table><thead><tr><th>构建池</th><th>OCI 平台</th><th>标签组</th><th>并发槽位</th><th>单 VM 规格</th><th>L1 工具链卷</th><th>快照模式</th></tr></thead><tbody>' + poolRows + '</tbody></table></div>' +
+      '</article>';
+    }).join('');
+  }
+
+  function syncNodeFilter(nodes) {
+    var sel = document.getElementById('jobNodeFilter');
+    var cur = sel.value;
+    var opts = ['<option value="">全部节点</option>'].concat(nodes.map(function (n) {
+      return '<option value="' + esc(n.node_name) + '">' + esc(n.node_name) + '</option>';
+    }));
+    var html = opts.join('');
+    if (sel.innerHTML !== html) {
+      sel.innerHTML = html;
+      sel.value = cur;
+    }
+  }
+
+  function renderJobsTable() {
+    var q = (document.getElementById('jobSearchInput').value || '').trim().toLowerCase();
+    var list = state.jobs.filter(function (j) {
+      if (!q) return true;
+      return String(j.job_id).indexOf(q) >= 0 ||
+        String(j.repo || '').toLowerCase().indexOf(q) >= 0 ||
+        String(j.name || '').toLowerCase().indexOf(q) >= 0 ||
+        String(j.pool || '').toLowerCase().indexOf(q) >= 0;
+    });
+    document.getElementById('jobCountLabel').textContent = list.length + ' 条记录';
+    var tbody = document.getElementById('jobsTableBody');
+    if (!list.length) {
+      tbody.innerHTML = '<tr><td colspan="10" class="empty">无匹配任务记录</td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map(function (j) {
+      return '<tr class="clickable" data-node="' + esc(j.node_name) + '" data-job="' + esc(j.job_id) + '" data-repo="' + esc(j.repo) + '" data-name="' + esc(j.name) + '">' +
+        '<td class="mono">#' + esc(j.job_id) + '</td>' +
+        '<td><div>' + esc(j.repo) + '</div><div style="font-size:12px;color:var(--muted)">' + esc(j.name) + '</div></td>' +
+        '<td class="mono">' + esc(j.node_name) + '</td>' +
+        '<td class="mono">' + esc(j.pool) + '</td>' +
+        '<td>' + jobStatusBadge(j.status) + '</td>' +
+        '<td class="mono">' + fmtMs(j.queue_ms) + '</td>' +
+        '<td class="mono">' + fmtMs(j.vm_boot_ms) + '</td>' +
+        '<td class="mono">' + fmtMs(j.duration_ms) + '</td>' +
+        '<td class="mono">' + (j.exit_code == null ? '--' : esc(j.exit_code)) + '</td>' +
+        '<td><button type="button" class="btn sm" data-open-log="1">查看日志</button></td>' +
+      '</tr>';
+    }).join('');
+  }
+
+  function renderCache(cache) {
+    if (!cache) return;
+    document.getElementById('cacheEntries').textContent = String(cache.entry_count || 0);
+    document.getElementById('cacheHits').textContent = String(cache.hits || 0);
+    document.getElementById('cacheMisses').textContent = String(cache.misses || 0);
+    var rate = ((cache.hit_rate || 0) * 100).toFixed(1) + '%';
+    document.getElementById('cacheHitRateFoot').textContent = '命中率 ' + rate;
+    document.getElementById('cacheServed').textContent = fmtBytes(cache.bytes_served || 0);
+    document.getElementById('cacheStoredFoot').textContent = '累计写入 ' + fmtBytes(cache.bytes_stored || 0);
+    var p = pct(cache.total_bytes || 0, cache.max_bytes || 0);
+    document.getElementById('cacheQuotaText').textContent = fmtBytes(cache.total_bytes || 0) + ' / ' + fmtBytes(cache.max_bytes || 0) + ' (' + p.toFixed(1) + '%)';
+    setBar(document.getElementById('cacheQuotaBar'), cache.total_bytes || 0, cache.max_bytes || 0);
+
+    var tbody = document.getElementById('cacheNodesBody');
+    var nodes = cache.nodes || [];
+    if (!nodes.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="empty">暂无缓存节点数据</td></tr>';
+    } else {
+      tbody.innerHTML = nodes.map(function (n) {
+        return '<tr>' +
+          '<td class="mono">' + esc(n.node_name) + '</td>' +
+          '<td>' + healthBadge(n.health) + '</td>' +
+          '<td class="mono">' + (n.entry_count || 0) + '</td>' +
+          '<td class="mono">' + fmtBytes(n.total_bytes || 0) + '</td>' +
+          '<td class="mono">' + fmtBytes(n.max_bytes || 0) + '</td>' +
+          '<td class="mono">' + (n.hits || 0) + ' / ' + (n.misses || 0) + '</td>' +
+          '<td class="mono">' + ((n.hit_rate || 0) * 100).toFixed(1) + '%</td>' +
+          '<td class="mono">' + fmtBytes(n.bytes_served || 0) + '</td>' +
+        '</tr>';
+      }).join('');
+    }
+  }
+
+  function fetchOverview() {
+    return fetch('/api/v1/overview').then(function (r) { return r.json(); }).then(function (ov) {
+      state.overview = ov;
+      renderOverview(ov);
+    }).catch(function () {});
+  }
+
+  function fetchJobs() {
+    var node = document.getElementById('jobNodeFilter').value;
+    var status = document.getElementById('jobStatusFilter').value;
+    var params = new URLSearchParams({ limit: '100' });
+    if (node) params.set('node', node);
+    if (status) params.set('status', status);
+    return fetch('/api/v1/jobs?' + params.toString()).then(function (r) { return r.json(); }).then(function (list) {
+      state.jobs = Array.isArray(list) ? list : [];
+      renderJobsTable();
+    }).catch(function () {});
+  }
+
+  function connectOverviewStream() {
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+    var es = new EventSource('/api/v1/events/stream');
+    state.eventSource = es;
+    es.onopen = function () { setStreamState('ok', '实时流已连接'); };
+    es.addEventListener('overview', function (ev) {
+      setStreamState('ok', '实时流已连接');
+      try {
+        var ov = JSON.parse(ev.data);
+        state.overview = ov;
+        renderOverview(ov);
+      } catch (e) {}
+    });
+    es.onerror = function () {
+      setStreamState('warn', '重连中');
+    };
+  }
+
+  function appendConsoleLine(text, cls) {
+    state.logLines.push(text);
+    var body = document.getElementById('consoleBody');
+    var span = document.createElement('span');
+    span.className = 'console-line' + (cls ? ' ' + cls : '');
+    span.textContent = text;
+    body.appendChild(span);
+    document.getElementById('consoleLineCount').textContent = state.logLines.length + ' 行';
+    if (document.getElementById('autoScrollCheck').checked) {
+      body.scrollTop = body.scrollHeight;
+    }
+  }
+
+  function closeDrawer() {
+    if (state.logSource) {
+      state.logSource.close();
+      state.logSource = null;
+    }
+    state.activeLog = null;
+    document.getElementById('drawerMask').classList.remove('open');
+    var drawer = document.getElementById('logDrawer');
+    drawer.classList.remove('open');
+    drawer.setAttribute('aria-hidden', 'true');
+  }
+
+  function openLogDrawer(node, jobId, repo, name) {
+    closeDrawer();
+    state.activeLog = { node: node, jobId: jobId };
+    state.logLines = [];
+    document.getElementById('consoleBody').textContent = '';
+    document.getElementById('consoleLineCount').textContent = '0 行';
+    document.getElementById('drawerTitle').textContent = '任务 #' + jobId + ' 实时终端';
+    document.getElementById('drawerMetaText').textContent = node + ' · ' + (repo || '') + (name ? ' / ' + name : '');
+    setDrawerPill('warn', '连接日志流');
+    document.getElementById('consoleStreamInfo').textContent = 'GET /api/v1/jobs/' + node + '/' + jobId + '/logs/stream';
+
+    document.getElementById('drawerMask').classList.add('open');
+    var drawer = document.getElementById('logDrawer');
+    drawer.classList.add('open');
+    drawer.setAttribute('aria-hidden', 'false');
+
+    var url = '/api/v1/jobs/' + encodeURIComponent(node) + '/' + encodeURIComponent(jobId) + '/logs/stream';
+    var es = new EventSource(url);
+    state.logSource = es;
+
+    es.onopen = function () {
+      setDrawerPill('ok', '实时输出中');
+    };
+    es.addEventListener('log', function (ev) {
+      setDrawerPill('ok', '实时输出中');
+      try {
+        var payload = JSON.parse(ev.data);
+        var line = payload.line == null ? '' : String(payload.line);
+        var cls = line.indexOf('[stderr]') === 0 ? 'err' : '';
+        appendConsoleLine(line, cls);
+      } catch (e) {}
+    });
+    es.addEventListener('done', function () {
+      setDrawerPill('', '日志流已结束');
+      appendConsoleLine('[系统] 日志流已结束\n', 'sys');
+      es.close();
+      if (state.logSource === es) state.logSource = null;
+    });
+    es.onerror = function () {
+      if (state.logSource === es) {
+        setDrawerPill('bad', '流连接中断');
+        es.close();
+        state.logSource = null;
+      }
+    };
+  }
+
+  function setDrawerPill(kind, text) {
+    var pill = document.getElementById('drawerStatePill');
+    var cls = kind ? ' ' + kind : '';
+    pill.className = 'pill' + cls;
+    pill.innerHTML = '<span class="dot' + cls + '"></span><span>' + esc(text) + '</span>';
+  }
+
+  function handlePrune() {
+    var btn = document.getElementById('pruneBtn');
+    var notice = document.getElementById('pruneNotice');
+    var maxGbRaw = document.getElementById('pruneMaxGb').value.trim();
+    var token = document.getElementById('pruneToken').value.trim();
+    var payload = {};
+    if (maxGbRaw !== '') payload.max_gb = Number(maxGbRaw);
+    var headers = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = 'Bearer ' + token;
+
+    btn.disabled = true;
+    notice.hidden = true;
+    fetch('/api/v1/cache/prune', { method: 'POST', headers: headers, body: JSON.stringify(payload) })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (data) {
+          return { ok: r.ok, status: r.status, data: data };
+        });
+      })
+      .then(function (res) {
+        notice.hidden = false;
+        if (!res.ok) {
+          notice.className = 'notice bad';
+          notice.textContent = res.status === 401
+            ? '鉴权失败 (401)：请填写有效的管理令牌'
+            : '清理失败 (HTTP ' + res.status + ')：' + (res.data.error || '未知错误');
+          return;
+        }
+        notice.className = 'notice ok';
+        notice.textContent = '清理完成：已淘汰 ' + (res.data.evicted_entries || 0) +
+          ' 条，释放 ' + fmtBytes(res.data.freed_bytes || 0) +
+          '，当前剩余 ' + fmtBytes(res.data.remaining_bytes || 0) + ' (' + (res.data.remaining_entries || 0) + ' 条)';
+        fetchOverview();
+      })
+      .catch(function (err) {
+        notice.hidden = false;
+        notice.className = 'notice bad';
+        notice.textContent = '请求异常：' + String(err);
+      })
+      .finally(function () { btn.disabled = false; });
+  }
+
+  document.querySelectorAll('.nav-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () { switchView(btn.getAttribute('data-view')); });
+  });
+  document.getElementById('gotoJobsBtn').addEventListener('click', function () { switchView('jobs'); });
+  document.getElementById('refreshBtn').addEventListener('click', function () {
+    fetchOverview();
+    if (state.view === 'jobs') fetchJobs();
+  });
+  document.getElementById('jobNodeFilter').addEventListener('change', fetchJobs);
+  document.getElementById('jobStatusFilter').addEventListener('change', fetchJobs);
+  document.getElementById('jobSearchInput').addEventListener('input', renderJobsTable);
+  document.getElementById('pruneBtn').addEventListener('click', handlePrune);
+  document.getElementById('drawerMask').addEventListener('click', closeDrawer);
+  document.getElementById('drawerCloseBtn').addEventListener('click', closeDrawer);
+  document.getElementById('clearLogBtn').addEventListener('click', function () {
+    state.logLines = [];
+    document.getElementById('consoleBody').textContent = '';
+    document.getElementById('consoleLineCount').textContent = '0 行';
+  });
+  document.getElementById('copyLogBtn').addEventListener('click', function () {
+    var text = state.logLines.join('');
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        document.getElementById('consoleStreamInfo').textContent = '已复制到剪贴板';
+      }).catch(function () {});
+    }
+  });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape') closeDrawer();
+  });
+
+  ['overviewJobsBody', 'jobsTableBody'].forEach(function (id) {
+    document.getElementById(id).addEventListener('click', function (ev) {
+      var tr = ev.target.closest('tr[data-job]');
+      if (!tr) return;
+      openLogDrawer(
+        tr.getAttribute('data-node'),
+        tr.getAttribute('data-job'),
+        tr.getAttribute('data-repo'),
+        tr.getAttribute('data-name')
+      );
+    });
+  });
+
+  fetchOverview();
+  connectOverviewStream();
+})();
+</script>
+</body>
+</html>

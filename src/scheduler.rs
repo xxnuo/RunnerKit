@@ -1,10 +1,12 @@
 use crate::budget::{HostProbeFn, ResourceBudget};
 use crate::cache_server::{cache_router, CacheServerState};
-use crate::config::{PoolConfig, RunnerKitConfig, RuntimePaths};
+use crate::config::{FleetRole, PoolConfig, RuntimePaths, RunnerKitConfig};
 use crate::control::{bind_control_listener, control_router, ControlState};
+use crate::dashboard::{dashboard_router, DashboardState, LocalNodeSource, LocalSource};
+use crate::fleet::{run_worker_heartbeat_loop, spawn_hub_wakeup_push, FleetRegistry};
 use crate::github::{GitHubClient, QueuedJob};
-use crate::matcher::matching_pools;
 use crate::oskit_runner::{LogHub, OskitRunner};
+use crate::matcher::matching_pools;
 use crate::statedb::{now_ms, ClaimDecision, StateDb};
 use crate::webhook::{webhook_router, WebhookState};
 use anyhow::{bail, Result};
@@ -15,10 +17,11 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub once: bool,
     pub dry_run: bool,
+    pub dashboard_listen: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -26,6 +29,7 @@ pub struct BoundAddrs {
     pub cache_addr: String,
     pub webhook_addr: Option<String>,
     pub control_endpoint: String,
+    pub dashboard_addr: Option<String>,
 }
 
 pub async fn run_daemon(
@@ -102,11 +106,28 @@ pub async fn run_daemon_with_hooks(
     };
 
     let wakeup = Arc::new(Notify::new());
+    let fleet_change_notify = Arc::new(Notify::new());
     let budget = match probe_override {
         Some(probe) => ResourceBudget::with_probe(&cfg.node, wakeup.clone(), probe),
         None => ResourceBudget::from_node(&cfg.node, wakeup.clone()),
     };
     let high_prio_queue: Arc<Mutex<VecDeque<QueuedJob>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let pools_arc = Arc::new(cfg.pools.clone());
+    let fleet_registry = FleetRegistry::new(
+        cfg.node.name.clone(),
+        cfg.fleet.role,
+        cfg.fleet.node_ttl_secs,
+    );
+    let fleet_token = cfg.fleet.resolve_token();
+    if matches!(cfg.fleet.role, FleetRole::Hub | FleetRole::Worker) && fleet_token.is_none() {
+        tracing::warn!(
+            "[runnerkit:{}] fleet role is {} but env var {} is empty; internal fleet endpoints will reject requests (401)",
+            cfg.node.name,
+            cfg.fleet.role,
+            cfg.fleet.token_env_name()
+        );
+    }
+    let (admin_token_required, admin_token) = cfg.dashboard.resolved_admin_token();
 
     // 2. Start L2 actions/cache HTTP server.
     let cache_listener = TcpListener::bind(&cfg.node.cache_listen_addr).await?;
@@ -155,7 +176,15 @@ pub async fn run_daemon_with_hooks(
         let listener = TcpListener::bind(listen_addr).await?;
         let local = listener.local_addr()?;
         bound_webhook_addr = Some(local.to_string());
-        let wh_state = WebhookState::new(secret, high_prio_queue.clone(), wakeup.clone());
+        let mut wh_state = WebhookState::new(secret, high_prio_queue.clone(), wakeup.clone());
+        if cfg.fleet.role == FleetRole::Hub {
+            let reg_cb = fleet_registry.clone();
+            let tok_cb = fleet_token.clone();
+            wh_state = wh_state.with_on_queued(Arc::new(move |job| {
+                let targets = reg_cb.enqueue_wakeup_for_matching_workers(job.clone());
+                spawn_hub_wakeup_push(targets, job, tok_cb.clone());
+            }));
+        }
         let wh_shutdown = shutdown.clone();
         tokio::spawn(async move {
             let _ = axum::serve(listener, webhook_router(wh_state))
@@ -174,7 +203,6 @@ pub async fn run_daemon_with_hooks(
     let control_ep_str = cfg.control_endpoint_str(&paths);
     let control_listener = bind_control_listener(&control_ep_str).await?;
     let bound_control_ep = control_listener.endpoint_str();
-    let pools_arc = Arc::new(cfg.pools.clone());
     let control_state = ControlState {
         node_name: cfg.node.name.clone(),
         started_at,
@@ -182,7 +210,7 @@ pub async fn run_daemon_with_hooks(
         budget: budget.clone(),
         db: db.clone(),
         cache: cache_state.clone(),
-        log_hub,
+        log_hub: log_hub.clone(),
         paths: paths.clone(),
         cache_listen_addr: cache_local_addr.to_string(),
         webhook_listen_addr: bound_webhook_addr.clone(),
@@ -196,11 +224,111 @@ pub async fn run_daemon_with_hooks(
             .await;
     });
 
+    // 5. Start optional Web Dashboard & Fleet Hub/Worker HTTP server.
+    let local_source = LocalNodeSource {
+        node_name: cfg.node.name.clone(),
+        role: cfg.fleet.role,
+        started_at,
+        advertise_url: cfg.fleet.advertise_url.clone(),
+        pools: pools_arc.clone(),
+        budget: budget.clone(),
+        db: db.clone(),
+        cache: cache_state.clone(),
+        log_hub: log_hub.clone(),
+        paths: paths.clone(),
+        high_prio_queue: high_prio_queue.clone(),
+        scheduler_wakeup: wakeup.clone(),
+    };
+    if let Some(payload) = local_source.snapshot() {
+        fleet_registry.set_local_node(payload);
+    }
+
+    let dashboard_listen = opts
+        .dashboard_listen
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if cfg.dashboard.enabled {
+                Some(cfg.dashboard.listen_addr.clone())
+            } else if cfg.fleet.role == FleetRole::Worker {
+                cfg.fleet
+                    .advertise_url
+                    .as_deref()
+                    .and_then(extract_host_port)
+            } else {
+                None
+            }
+        });
+
+    let mut bound_dashboard_addr: Option<String> = None;
+    if let Some(listen_addr) = dashboard_listen {
+        let dash_listener = TcpListener::bind(&listen_addr).await?;
+        let dash_local = dash_listener.local_addr()?;
+        bound_dashboard_addr = Some(dash_local.to_string());
+        let mut src_with_adv = local_source.clone();
+        if src_with_adv.advertise_url.is_none() {
+            src_with_adv.advertise_url = Some(format!("http://{dash_local}"));
+        }
+        let dash_state = DashboardState::new(
+            fleet_registry.clone(),
+            LocalSource::InProcess(src_with_adv),
+            fleet_token.clone(),
+            admin_token_required,
+            admin_token,
+        );
+        let dash_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(dash_listener, dashboard_router(dash_state))
+                .with_graceful_shutdown(async move {
+                    dash_shutdown.notified().await;
+                })
+                .await;
+        });
+        tracing::info!(
+            "[runnerkit:{}] dashboard & fleet API listening on http://{dash_local}",
+            cfg.node.name
+        );
+    }
+
+    // 6. Start Fleet Worker heartbeat loop if configured as worker.
+    if cfg.fleet.role == FleetRole::Worker {
+        if let Some(hub_url) = cfg
+            .fleet
+            .hub_url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let mut worker_src = local_source.clone();
+            if worker_src.advertise_url.is_none() {
+                if let Some(ref dash_addr) = bound_dashboard_addr {
+                    worker_src.advertise_url = Some(format!("http://{dash_addr}"));
+                }
+            }
+            let hb_queue = high_prio_queue.clone();
+            let hb_wakeup = wakeup.clone();
+            let hb_change = fleet_change_notify.clone();
+            let hb_shutdown = shutdown.clone();
+            let hb_token = fleet_token.clone();
+            let hb_interval = cfg.fleet.heartbeat_interval_secs;
+            tokio::spawn(run_worker_heartbeat_loop(
+                hub_url,
+                hb_token,
+                hb_interval,
+                move || worker_src.snapshot(),
+                hb_queue,
+                hb_wakeup,
+                hb_change,
+                hb_shutdown,
+            ));
+        }
+    }
+
     if let Some(tx) = ready_tx {
         let _ = tx.send(BoundAddrs {
             cache_addr: cache_local_addr.to_string(),
             webhook_addr: bound_webhook_addr.clone(),
             control_endpoint: bound_control_ep.clone(),
+            dashboard_addr: bound_dashboard_addr.clone(),
         });
     }
 
@@ -422,11 +550,17 @@ pub async fn run_daemon_with_hooks(
             let pool_c = pool.clone();
             let node_name = cfg.node.name.clone();
             let cache_url = cache_advertise_url.clone();
+            let local_src_c = local_source.clone();
+            let fleet_reg_c = fleet_registry.clone();
+            let hb_change_c = fleet_change_notify.clone();
 
             tasks.spawn(async move {
                 let _lease = lease; // Released immediately on return or panic, waking scheduler!
                 let start = Instant::now();
                 let db_started = db_c.clone();
+                let local_src_started = local_src_c.clone();
+                let fleet_reg_started = fleet_reg_c.clone();
+                let hb_change_started = hb_change_c.clone();
                 let jid = job.id;
                 let res = oskit_c
                     .run_job(
@@ -443,6 +577,10 @@ pub async fn run_daemon_with_hooks(
                                 log_path,
                                 now_ms(),
                             );
+                            if let Some(snap) = local_src_started.snapshot() {
+                                fleet_reg_started.set_local_node(snap);
+                            }
+                            hb_change_started.notify_one();
                         },
                     )
                     .await;
@@ -484,6 +622,10 @@ pub async fn run_daemon_with_hooks(
                         );
                     }
                 }
+                if let Some(snap) = local_src_c.snapshot() {
+                    fleet_reg_c.set_local_node(snap);
+                }
+                hb_change_c.notify_one();
             });
         }
 
@@ -519,6 +661,18 @@ pub async fn run_daemon_with_hooks(
     while tasks.join_next().await.is_some() {}
     tracing::info!("[runnerkit:{}] stopped", cfg.node.name);
     Ok(())
+}
+
+fn extract_host_port(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let authority = without_scheme.split('/').next()?.trim();
+    if authority.is_empty() || !authority.contains(':') {
+        return None;
+    }
+    Some(authority.to_string())
 }
 
 async fn shutdown_signal() {
