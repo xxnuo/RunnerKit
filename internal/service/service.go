@@ -252,11 +252,17 @@ func installWindowsTask(binPath, home, name string, paths config.RunnerPaths) er
 	}
 	taskName := windowsTaskName(name)
 	_ = Stop(name)
-	tr := fmt.Sprintf(`cmd.exe /c "%s"`, wrapper)
-	if err := runCmd("schtasks", "/Create", "/TN", taskName, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F", "/TR", tr); err != nil {
-		return err
-	}
-	return runCmd("schtasks", "/Run", "/TN", taskName)
+
+	ps := fmt.Sprintf(`
+$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c "%s"'
+$trigger = New-ScheduledTaskTrigger -AtStartup
+$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable
+Register-ScheduledTask -TaskName '%s' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+Start-ScheduledTask -TaskName '%s'
+`, wrapper, taskName, taskName)
+
+	return runCmd("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps)
 }
 
 func runCmd(name string, args ...string) error {
