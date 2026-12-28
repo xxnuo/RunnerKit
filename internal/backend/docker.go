@@ -68,14 +68,29 @@ func (d *DockerBackend) dockerEnv() ([]string, string, error) {
 	return env, pathVal, nil
 }
 
-func (d *DockerBackend) ensureDaemon(ctx context.Context, env []string) error {
+func resolveBinInPath(name, pathVal string) string {
+	for _, dir := range filepath.SplitList(pathVal) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, name)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
+	}
+	return name
+}
+
+func (d *DockerBackend) ensureDaemon(ctx context.Context, env []string, pathVal string) error {
 	if d.cfg.Docker.OrbStack || runtime.GOOS == "darwin" {
-		orbCmd := exec.CommandContext(ctx, "orb", "start")
+		orbBin := resolveBinInPath("orb", pathVal)
+		orbCmd := exec.CommandContext(ctx, orbBin, "start")
 		orbCmd.Env = env
 		_ = orbCmd.Run()
 	}
+	dockerBin := resolveBinInPath("docker", pathVal)
 	for i := 0; i < 30; i++ {
-		cmd := exec.CommandContext(ctx, "docker", "info")
+		cmd := exec.CommandContext(ctx, dockerBin, "info")
 		cmd.Env = env
 		if err := cmd.Run(); err == nil {
 			return nil
@@ -86,17 +101,18 @@ func (d *DockerBackend) ensureDaemon(ctx context.Context, env []string) error {
 		case <-time.After(2 * time.Second):
 		}
 	}
-	return fmt.Errorf("docker daemon is not reachable")
+	return fmt.Errorf("docker daemon is not reachable (tried %s)", dockerBin)
 }
 
 func (d *DockerBackend) Prepare(ctx context.Context) error {
-	env, _, err := d.dockerEnv()
+	env, pathVal, err := d.dockerEnv()
 	if err != nil {
 		return err
 	}
-	if err := d.ensureDaemon(ctx, env); err != nil {
+	if err := d.ensureDaemon(ctx, env, pathVal); err != nil {
 		return err
 	}
+	dockerBin := resolveBinInPath("docker", pathVal)
 	for slot := 0; slot < d.cfg.Concurrency; slot++ {
 		if err := os.MkdirAll(d.paths.SlotCacheDir(slot), 0o755); err != nil {
 			return err
@@ -129,7 +145,7 @@ func (d *DockerBackend) Prepare(ctx context.Context) error {
 	}
 
 	log.Printf("[docker:%s] building image %s (template=%s, runner=%s)...", d.cfg.Name, d.cfg.Docker.Image, tpl, d.cfg.RunnerVersion)
-	cmd := exec.CommandContext(ctx, "docker", "build",
+	cmd := exec.CommandContext(ctx, dockerBin, "build",
 		"--build-arg", "RUNNER_VERSION="+d.cfg.RunnerVersion,
 		"-t", d.cfg.Docker.Image,
 		d.paths.BuildDir,
@@ -141,13 +157,14 @@ func (d *DockerBackend) Prepare(ctx context.Context) error {
 }
 
 func (d *DockerBackend) RunJob(ctx context.Context, slot int, job github.QueuedJob, jitConfig string) error {
-	env, _, err := d.dockerEnv()
+	env, pathVal, err := d.dockerEnv()
 	if err != nil {
 		return err
 	}
-	if err := d.ensureDaemon(ctx, env); err != nil {
+	if err := d.ensureDaemon(ctx, env, pathVal); err != nil {
 		return err
 	}
+	dockerBin := resolveBinInPath("docker", pathVal)
 
 	cacheDir := d.paths.SlotCacheDir(slot)
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
@@ -155,7 +172,7 @@ func (d *DockerBackend) RunJob(ctx context.Context, slot int, job github.QueuedJ
 	}
 
 	containerName := fmt.Sprintf("runnerkit-%s-s%d-j%d", d.cfg.Name, slot, job.ID)
-	rmOld := exec.Command("docker", "rm", "-f", containerName)
+	rmOld := exec.Command(dockerBin, "rm", "-f", containerName)
 	rmOld.Env = env
 	_ = rmOld.Run()
 
@@ -171,13 +188,13 @@ func (d *DockerBackend) RunJob(ctx context.Context, slot int, job github.QueuedJ
 	args = append(args, d.cfg.Docker.ExtraArgs...)
 	args = append(args, d.cfg.Docker.Image)
 
-	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd := exec.CommandContext(ctx, dockerBin, args...)
 	cmd.Env = env
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	err = cmd.Run()
 	if ctx.Err() != nil {
-		killCmd := exec.Command("docker", "rm", "-f", containerName)
+		killCmd := exec.Command(dockerBin, "rm", "-f", containerName)
 		killCmd.Env = env
 		_ = killCmd.Run()
 	}
@@ -185,22 +202,23 @@ func (d *DockerBackend) RunJob(ctx context.Context, slot int, job github.QueuedJ
 }
 
 func (d *DockerBackend) Cleanup(ctx context.Context, purgeCache bool) error {
-	env, _, err := d.dockerEnv()
+	env, pathVal, err := d.dockerEnv()
 	if err != nil {
 		return err
 	}
+	dockerBin := resolveBinInPath("docker", pathVal)
 	prefix := fmt.Sprintf("runnerkit-%s-", d.cfg.Name)
-	ps := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "name="+prefix)
+	ps := exec.CommandContext(ctx, dockerBin, "ps", "-aq", "--filter", "name="+prefix)
 	ps.Env = env
 	if out, err := ps.Output(); err == nil {
 		for _, id := range strings.Fields(string(out)) {
-			rm := exec.CommandContext(ctx, "docker", "rm", "-f", id)
+			rm := exec.CommandContext(ctx, dockerBin, "rm", "-f", id)
 			rm.Env = env
 			_ = rm.Run()
 		}
 	}
 	if purgeCache && d.cfg.Docker.Template != "" {
-		rmi := exec.CommandContext(ctx, "docker", "rmi", "-f", d.cfg.Docker.Image)
+		rmi := exec.CommandContext(ctx, dockerBin, "rmi", "-f", d.cfg.Docker.Image)
 		rmi.Env = env
 		_ = rmi.Run()
 	}
