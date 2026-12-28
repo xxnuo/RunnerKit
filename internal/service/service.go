@@ -70,7 +70,7 @@ func Stop(name string) error {
 		return runCmd("launchctl", "bootout", "gui/"+uid+"/"+launchdLabel(name))
 	case "windows":
 		_ = runCmd("schtasks", "/End", "/TN", windowsTaskName(name))
-		ps := fmt.Sprintf(`Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*runnerkit*run*--name %s*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`, name)
+		ps := fmt.Sprintf(`Get-CimInstance Win32_Process -Filter "Name='runnerkit.exe'" | Where-Object { $_.CommandLine -match '\brun\b' -and $_.CommandLine -match '--name\s+%s(\s|$)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`, name)
 		_ = runCmd("powershell", "-NoProfile", "-Command", ps)
 		return nil
 	default:
