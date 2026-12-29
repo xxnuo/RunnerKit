@@ -204,15 +204,28 @@ impl PoolPlatform {
             Self::Macos => "darwin",
         };
         let lower_img = image.to_ascii_lowercase();
-        let is_arm = labels
-            .iter()
-            .any(|l| {
+        let has_label = |targets: &[&str]| {
+            labels.iter().any(|l| {
                 let s = l.trim().to_ascii_lowercase();
-                s == "arm64" || s == "aarch64"
+                targets.iter().any(|t| s == *t)
             })
+        };
+        let is_arm = has_label(&["arm64", "aarch64"])
             || lower_img.contains("arm64")
             || lower_img.contains("aarch64");
-        let arch = if is_arm { "arm64" } else { "amd64" };
+        let is_amd = has_label(&["amd64", "x86_64", "x64"])
+            || lower_img.contains("amd64")
+            || lower_img.contains("x86_64")
+            || lower_img.contains("-x64")
+            || lower_img.contains("_x64");
+        let host_arch = crate::fleet::host_arch_name();
+        let arch = if is_arm {
+            "arm64"
+        } else if is_amd {
+            "amd64"
+        } else {
+            host_arch.as_str()
+        };
         format!("{os}/{arch}")
     }
 }
@@ -831,6 +844,15 @@ toolchain_volume = "rk-toolchain-win-amd64"
         assert_eq!(
             cfg.pools[0].normalized_labels(),
             vec!["self-hosted", "linux", "x64"]
+        );
+        assert_eq!(cfg.pools[0].oci_platform(), "linux/amd64");
+        assert_eq!(
+            PoolPlatform::Linux.oci_platform(&["self-hosted".into(), "arm64".into()], "oskit/base"),
+            "linux/arm64"
+        );
+        assert_eq!(
+            PoolPlatform::Linux.oci_platform(&["self-hosted".into()], "oskit/base"),
+            format!("linux/{}", crate::fleet::host_arch_name())
         );
         assert_eq!(cfg.pools[1].resolved_platform(), PoolPlatform::Windows);
         assert_eq!(cfg.pools[1].resolved_platform().cache_mount_target(), r"C:\cache");

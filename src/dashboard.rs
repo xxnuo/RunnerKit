@@ -100,11 +100,8 @@ impl StandaloneControlSource {
             .pools
             .into_iter()
             .map(|p| {
-                let os_part = match p.platform.as_str() {
-                    "macos" => "darwin",
-                    other => other,
-                };
-                let oci_platform = format!("{os_part}/{arch}");
+                let oci_platform = crate::config::PoolPlatform::infer(&p.image, &p.labels)
+                    .oci_platform(&p.labels, &p.image);
                 FleetPoolSnapshot {
                     name: p.name,
                     platform: p.platform,
