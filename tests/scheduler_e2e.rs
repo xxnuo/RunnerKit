@@ -511,7 +511,24 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
         }
         assert!(env.iter().any(|e| e.starts_with("ACTIONS_CACHE_URL=http://host.oskit.internal:")));
         assert!(env.iter().any(|e| e.starts_with("ACTIONS_RESULTS_URL=http://host.oskit.internal:")));
-        assert!(env.iter().any(|e| e.starts_with("ACTIONS_RUNTIME_TOKEN=rk-")));
+        assert!(env.iter().any(|e| e.starts_with("RUNNERKIT_CACHE_URL=http://host.oskit.internal:")));
+        assert!(env.contains(&"ACTIONS_CACHE_SERVICE_V2=True"));
+        assert!(env.contains(&"NODE_OPTIONS=--require /tmp/rk-cache-hook.cjs"));
+        assert!(env.contains(&"ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/rk-job-started.sh"));
+        let token_entry = env
+            .iter()
+            .find_map(|e| e.strip_prefix("ACTIONS_RUNTIME_TOKEN="))
+            .expect("ACTIONS_RUNTIME_TOKEN present");
+        assert_eq!(
+            token_entry.split('.').count(),
+            3,
+            "ACTIONS_RUNTIME_TOKEN must be a 3-segment JWT: {token_entry}"
+        );
+        let rk_token_entry = env
+            .iter()
+            .find_map(|e| e.strip_prefix("RUNNERKIT_CACHE_TOKEN="))
+            .expect("RUNNERKIT_CACHE_TOKEN present");
+        assert_eq!(token_entry, rk_token_entry);
     }
 
     // 3. Control status reflects active slot & budget while job 101 runs.

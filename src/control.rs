@@ -245,7 +245,7 @@ async fn handle_cache_prune(
     }
 }
 
-/// Bind and serve the control HTTP API on either a Unix socket or TCP address.
+/// Bind and serve the control HTTP API on a Unix socket, Windows Named Pipe, or TCP address.
 pub async fn bind_control_listener(endpoint_str: &str) -> Result<ControlListener> {
     let ep = Endpoint::parse(endpoint_str)?;
     match ep {
@@ -269,15 +269,93 @@ pub async fn bind_control_listener(endpoint_str: &str) -> Result<ControlListener
             let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
             Ok(ControlListener::Tcp(listener))
         }
-        Endpoint::NamedPipe(_) => {
-            bail!("named pipe control listener is not implemented; use a TCP address")
+        Endpoint::NamedPipe(pipe_path) => {
+            #[cfg(windows)]
+            {
+                let listener = WindowsNamedPipeListener::bind(pipe_path)?;
+                Ok(ControlListener::NamedPipe(listener))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = pipe_path;
+                bail!("named pipe control listener is only supported on Windows")
+            }
         }
+    }
+}
+
+#[cfg(windows)]
+pub struct WindowsNamedPipeListener {
+    pipe_path: String,
+    current: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+#[cfg(windows)]
+impl WindowsNamedPipeListener {
+    pub fn bind(pipe_path: String) -> Result<Self> {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let current = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe_path)?;
+        Ok(Self { pipe_path, current })
+    }
+
+    pub fn uri(&self) -> String {
+        let clean = self.pipe_path.replace('\\', "/");
+        let stripped = clean.trim_start_matches('/');
+        format!("npipe:////{stripped}")
+    }
+}
+
+#[cfg(windows)]
+impl axum::serve::Listener for WindowsNamedPipeListener {
+    type Io = tokio::net::windows::named_pipe::NamedPipeServer;
+    type Addr = String;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        loop {
+            match self.current.connect().await {
+                Ok(()) => match ServerOptions::new().create(&self.pipe_path) {
+                    Ok(next) => {
+                        let connected = std::mem::replace(&mut self.current, next);
+                        return (connected, self.pipe_path.clone());
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            pipe = %self.pipe_path,
+                            error = %err,
+                            "failed rotating next Windows named pipe server instance"
+                        );
+                        let _ = self.current.disconnect();
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        pipe = %self.pipe_path,
+                        error = %err,
+                        "Windows named pipe accept error"
+                    );
+                    if let Ok(fresh) = ServerOptions::new().create(&self.pipe_path) {
+                        self.current = fresh;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.pipe_path.clone())
     }
 }
 
 pub enum ControlListener {
     #[cfg(unix)]
     Unix(tokio::net::UnixListener, std::path::PathBuf),
+    #[cfg(windows)]
+    NamedPipe(WindowsNamedPipeListener),
     Tcp(tokio::net::TcpListener),
 }
 
@@ -286,6 +364,8 @@ impl ControlListener {
         match self {
             #[cfg(unix)]
             Self::Unix(_, path) => format!("unix://{}", path.display()),
+            #[cfg(windows)]
+            Self::NamedPipe(l) => l.uri(),
             Self::Tcp(l) => match l.local_addr() {
                 Ok(addr) => format!("http://{addr}"),
                 Err(_) => String::new(),
@@ -306,6 +386,12 @@ impl ControlListener {
                     .await;
                 let _ = std::fs::remove_file(&path);
                 res?;
+            }
+            #[cfg(windows)]
+            Self::NamedPipe(listener) => {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(shutdown)
+                    .await?;
             }
             Self::Tcp(listener) => {
                 axum::serve(listener, router)

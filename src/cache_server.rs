@@ -2,12 +2,12 @@ use crate::statedb::{now_ms, CacheEntryRecord, StateDb};
 use anyhow::Result;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::stream;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -168,7 +168,9 @@ impl CacheServerState {
 
 pub fn cache_router(state: CacheServerState) -> Router {
     Router::new()
-        // v1 REST protocol
+        // v1 REST protocol (both singular `/cache` used by `@actions/cache` getCacheEntry
+        // and plural `/caches` used by reserveCache / diagnostics / tests)
+        .route("/_apis/artifactcache/cache", get(v1_find_cache))
         .route(
             "/_apis/artifactcache/caches",
             get(v1_find_cache).post(v1_reserve_cache),
@@ -177,8 +179,11 @@ pub fn cache_router(state: CacheServerState) -> Router {
             "/_apis/artifactcache/caches/{id}",
             patch(v1_upload_chunk).post(v1_commit_cache),
         )
-        .route("/_apis/artifactcache/artifacts/{id}", get(v1_get_artifact))
-        // v2 Twirp protocol (JSON & Protobuf wire format)
+        .route(
+            "/_apis/artifactcache/artifacts/{id}",
+            get(v1_get_artifact).head(v1_head_artifact),
+        )
+        // v2 Twirp protocol (root `/twirp/...` and `/_apis/twirp/...`, JSON & Protobuf wire format)
         .route(
             "/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL",
             post(v2_get_download_url),
@@ -191,20 +196,207 @@ pub fn cache_router(state: CacheServerState) -> Router {
             "/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload",
             post(v2_finalize_entry),
         )
+        .route(
+            "/_apis/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL",
+            post(v2_get_download_url),
+        )
+        .route(
+            "/_apis/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry",
+            post(v2_create_entry),
+        )
+        .route(
+            "/_apis/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload",
+            post(v2_finalize_entry),
+        )
         // Local Azure-compatible blob upload/download endpoints
-        .route("/_blobs/{id}", put(blob_put).get(blob_get))
+        .route(
+            "/_blobs/{id}",
+            put(blob_put).get(blob_get).head(blob_head),
+        )
+        // Fallback normalizes duplicate slashes (`//twirp/...`, `//_apis/...`) and optional URL path prefixes.
+        .fallback(fallback_normalized_dispatch)
         .with_state(state)
+}
+
+pub fn normalize_request_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 1);
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+async fn fallback_normalized_dispatch(
+    State(state): State<CacheServerState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let norm = normalize_request_path(uri.path());
+
+    // Twirp v2 endpoints under any prefix (e.g. `//twirp/...`, `/prefix/twirp/...`, `/prefix/_apis/twirp/...`)
+    const TWIRP_SVC: &str = "/twirp/github.actions.results.api.v1.CacheService/";
+    if method == Method::POST {
+        if let Some(pos) = norm.rfind(TWIRP_SVC) {
+            let rpc = &norm[pos + TWIRP_SVC.len()..];
+            return match rpc {
+                "GetCacheEntryDownloadURL" => v2_get_download_url(State(state), headers, body).await,
+                "CreateCacheEntry" => v2_create_entry(State(state), headers, body).await,
+                "FinalizeCacheEntryUpload" => v2_finalize_entry(State(state), headers, body).await,
+                _ => StatusCode::NOT_FOUND.into_response(),
+            };
+        }
+    }
+
+    // v1 REST endpoints under any prefix or double-slash path
+    const V1_PREFIX: &str = "/_apis/artifactcache/";
+    if let Some(pos) = norm.rfind(V1_PREFIX) {
+        let sub = &norm[pos + V1_PREFIX.len()..];
+        if (sub == "cache" || sub == "caches") && method == Method::GET {
+            let q = parse_v1_find_query_str(uri.query().unwrap_or(""));
+            return v1_find_cache(State(state), headers, Query(q)).await;
+        }
+        if sub == "caches" && method == Method::POST {
+            return match serde_json::from_slice::<V1ReserveReq>(&body) {
+                Ok(req) => v1_reserve_cache(State(state), Json(req)).await,
+                Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+            };
+        }
+        if let Some(id_str) = sub.strip_prefix("caches/") {
+            if let Ok(id) = id_str.parse::<u64>() {
+                if method == Method::PATCH {
+                    return v1_upload_chunk(State(state), Path(id), headers, body).await;
+                }
+                if method == Method::POST {
+                    return match serde_json::from_slice::<V1CommitReq>(&body) {
+                        Ok(req) => v1_commit_cache(State(state), Path(id), Json(req)).await,
+                        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+                    };
+                }
+            }
+        }
+        if let Some(id_str) = sub.strip_prefix("artifacts/") {
+            if !id_str.is_empty() && !id_str.contains('/') {
+                if method == Method::HEAD {
+                    return serve_blob(&state, id_str, true, &headers).await;
+                }
+                if method == Method::GET {
+                    return serve_blob(&state, id_str, false, &headers).await;
+                }
+            }
+        }
+    }
+
+    // Blob upload/download under any prefix or double-slash path
+    const BLOB_PREFIX: &str = "/_blobs/";
+    if let Some(pos) = norm.rfind(BLOB_PREFIX) {
+        let id_str = &norm[pos + BLOB_PREFIX.len()..];
+        if !id_str.is_empty() && !id_str.contains('/') {
+            if method == Method::PUT {
+                let q = parse_blob_put_query_str(uri.query().unwrap_or(""));
+                return blob_put(State(state), Path(id_str.to_string()), Query(q), body).await;
+            }
+            if method == Method::HEAD {
+                return serve_blob(&state, id_str, true, &headers).await;
+            }
+            if method == Method::GET {
+                return serve_blob(&state, id_str, false, &headers).await;
+            }
+        }
+    }
+
+    StatusCode::NOT_FOUND.into_response()
 }
 
 // ---------------------------------------------------------------------------
 // v1 REST handlers
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct V1FindQuery {
-    keys: String,
+    #[serde(default)]
+    keys: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
     #[serde(default)]
     version: String,
+}
+
+fn parse_v1_find_query_str(raw: &str) -> V1FindQuery {
+    let mut out = V1FindQuery::default();
+    for pair in raw.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded = percent_decode(v);
+        match k {
+            "keys" => out.keys = Some(decoded),
+            "key" => out.key = Some(decoded),
+            "version" => out.version = decoded,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_blob_put_query_str(raw: &str) -> BlobPutQuery {
+    let mut comp = None;
+    let mut blockid = None;
+    for pair in raw.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded = percent_decode(v);
+        match k {
+            "comp" => comp = Some(decoded),
+            "blockid" => blockid = Some(decoded),
+            _ => {}
+        }
+    }
+    BlobPutQuery { comp, blockid }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 async fn v1_find_cache(
@@ -212,8 +404,21 @@ async fn v1_find_cache(
     headers: HeaderMap,
     Query(q): Query<V1FindQuery>,
 ) -> Response {
-    let keys: Vec<String> = q
-        .keys
+    let Some(raw_keys) = q.keys else {
+        // Diagnostics list endpoint: `GET /_apis/artifactcache/caches?key=...`
+        if q.key.is_some() {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "totalCount": 0,
+                    "artifactCaches": [],
+                })),
+            )
+                .into_response();
+        }
+        return (StatusCode::BAD_REQUEST, "missing keys query parameter").into_response();
+    };
+    let keys: Vec<String> = raw_keys
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -372,30 +577,73 @@ async fn v1_commit_cache(
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn v1_get_artifact(State(state): State<CacheServerState>, Path(id): Path<String>) -> Response {
-    serve_blob(&state, &id).await
+async fn v1_get_artifact(
+    State(state): State<CacheServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    serve_blob(&state, &id, false, &headers).await
+}
+
+async fn v1_head_artifact(
+    State(state): State<CacheServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    serve_blob(&state, &id, true, &headers).await
 }
 
 // ---------------------------------------------------------------------------
 // v2 Twirp handlers (JSON + minimal Protobuf wire compatibility)
 // ---------------------------------------------------------------------------
 
-fn is_protobuf_request(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|ct| {
-            let l = ct.to_ascii_lowercase();
-            l.contains("application/proto") || l.contains("application/x-protobuf")
-        })
-        .unwrap_or(false)
+fn protobuf_response_content_type(headers: &HeaderMap) -> Option<&'static str> {
+    let ct = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let lower = ct.to_ascii_lowercase();
+    if lower.contains("application/protobuf") {
+        Some("application/protobuf")
+    } else if lower.contains("application/x-protobuf") {
+        Some("application/x-protobuf")
+    } else if lower.contains("application/proto") || lower.contains("application/vnd.google.protobuf")
+    {
+        Some("application/proto")
+    } else {
+        None
+    }
+}
+
+fn deserialize_i64_flexible<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(0),
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_u64().map(|u| u as i64))
+            .ok_or_else(|| serde::de::Error::custom("invalid integer for size_bytes")),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(0)
+            } else {
+                trimmed
+                    .parse::<i64>()
+                    .map_err(|e| serde::de::Error::custom(format!("invalid size_bytes string: {e}")))
+            }
+        }
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "unexpected JSON type for size_bytes: {other}"
+        ))),
+    }
 }
 
 #[derive(Default, Deserialize)]
 struct V2GetUrlReq {
     #[serde(default)]
     key: String,
-    #[serde(default)]
+    #[serde(default, alias = "restoreKeys")]
     restore_keys: Vec<String>,
     #[serde(default)]
     version: String,
@@ -405,7 +653,11 @@ struct V2GetUrlReq {
 struct V2GetUrlResp {
     ok: bool,
     matched_key: String,
+    #[serde(rename = "matchedKey")]
+    matched_key_camel: String,
     signed_download_url: String,
+    #[serde(rename = "signedDownloadUrl")]
+    signed_download_url_camel: String,
 }
 
 async fn v2_get_download_url(
@@ -413,8 +665,8 @@ async fn v2_get_download_url(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let use_proto = is_protobuf_request(&headers);
-    let req = if use_proto {
+    let proto_ct = protobuf_response_content_type(&headers);
+    let req = if proto_ct.is_some() {
         decode_v2_get_url_proto(&body)
     } else {
         match serde_json::from_slice::<V2GetUrlReq>(&body) {
@@ -432,26 +684,31 @@ async fn v2_get_download_url(
     let resp = match state.db.lookup_cache_entry(&keys, &req.version, now_ms()) {
         Ok(Some(hit)) => {
             let base = state.base_url(&headers);
+            let url = format!("{base}/_blobs/{}", hit.entry_id);
             V2GetUrlResp {
                 ok: true,
+                matched_key_camel: hit.key.clone(),
                 matched_key: hit.key,
-                signed_download_url: format!("{base}/_blobs/{}", hit.entry_id),
+                signed_download_url_camel: url.clone(),
+                signed_download_url: url,
             }
         }
         Ok(None) => V2GetUrlResp {
             ok: false,
             matched_key: String::new(),
+            matched_key_camel: String::new(),
             signed_download_url: String::new(),
+            signed_download_url_camel: String::new(),
         },
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     };
 
-    if use_proto {
+    if let Some(ct) = proto_ct {
         let mut out = Vec::new();
         pb_write_bool(&mut out, 1, resp.ok);
         pb_write_string(&mut out, 2, &resp.signed_download_url);
         pb_write_string(&mut out, 3, &resp.matched_key);
-        proto_response(out)
+        proto_response_with_ct(out, ct)
     } else {
         (StatusCode::OK, Json(resp)).into_response()
     }
@@ -469,6 +726,8 @@ struct V2CreateReq {
 struct V2CreateResp {
     ok: bool,
     signed_upload_url: String,
+    #[serde(rename = "signedUploadUrl")]
+    signed_upload_url_camel: String,
 }
 
 async fn v2_create_entry(
@@ -476,8 +735,8 @@ async fn v2_create_entry(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let use_proto = is_protobuf_request(&headers);
-    let req = if use_proto {
+    let proto_ct = protobuf_response_content_type(&headers);
+    let req = if proto_ct.is_some() {
         decode_v2_create_proto(&body)
     } else {
         match serde_json::from_slice::<V2CreateReq>(&body) {
@@ -510,15 +769,17 @@ async fn v2_create_entry(
     );
 
     let base = state.base_url(&headers);
+    let upload_url = format!("{base}/_blobs/{upload_id}");
     let resp = V2CreateResp {
         ok: true,
-        signed_upload_url: format!("{base}/_blobs/{upload_id}"),
+        signed_upload_url_camel: upload_url.clone(),
+        signed_upload_url: upload_url,
     };
-    if use_proto {
+    if let Some(ct) = proto_ct {
         let mut out = Vec::new();
         pb_write_bool(&mut out, 1, resp.ok);
         pb_write_string(&mut out, 2, &resp.signed_upload_url);
-        proto_response(out)
+        proto_response_with_ct(out, ct)
     } else {
         (StatusCode::OK, Json(resp)).into_response()
     }
@@ -528,7 +789,11 @@ async fn v2_create_entry(
 struct V2FinalizeReq {
     #[serde(default)]
     key: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "sizeBytes",
+        deserialize_with = "deserialize_i64_flexible"
+    )]
     size_bytes: i64,
     #[serde(default)]
     version: String,
@@ -538,6 +803,8 @@ struct V2FinalizeReq {
 struct V2FinalizeResp {
     ok: bool,
     entry_id: u64,
+    #[serde(rename = "entryId")]
+    entry_id_camel: String,
 }
 
 async fn v2_finalize_entry(
@@ -545,8 +812,8 @@ async fn v2_finalize_entry(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let use_proto = is_protobuf_request(&headers);
-    let req = if use_proto {
+    let proto_ct = protobuf_response_content_type(&headers);
+    let req = if proto_ct.is_some() {
         decode_v2_finalize_proto(&body)
     } else {
         match serde_json::from_slice::<V2FinalizeReq>(&body) {
@@ -617,12 +884,13 @@ async fn v2_finalize_entry(
     let resp = V2FinalizeResp {
         ok: true,
         entry_id: pending.cache_id,
+        entry_id_camel: pending.cache_id.to_string(),
     };
-    if use_proto {
+    if let Some(ct) = proto_ct {
         let mut out = Vec::new();
         pb_write_bool(&mut out, 1, resp.ok);
         pb_write_varint_field(&mut out, 2, resp.entry_id);
-        proto_response(out)
+        proto_response_with_ct(out, ct)
     } else {
         (StatusCode::OK, Json(resp)).into_response()
     }
@@ -661,7 +929,7 @@ async fn blob_put(
             if let Err(err) = tokio::fs::write(&part_path, &body).await {
                 return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
             }
-            StatusCode::CREATED.into_response()
+            azure_created_response()
         }
         Some("blocklist") => {
             let xml = String::from_utf8_lossy(&body);
@@ -681,35 +949,195 @@ async fn blob_put(
             }
             .await;
             match res {
-                Ok(()) => StatusCode::CREATED.into_response(),
+                Ok(()) => azure_created_response(),
                 Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
             }
         }
         _ => match tokio::fs::write(&assembled_path, &body).await {
-            Ok(()) => StatusCode::CREATED.into_response(),
+            Ok(()) => azure_created_response(),
             Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
         },
     }
 }
 
-async fn blob_get(State(state): State<CacheServerState>, Path(id): Path<String>) -> Response {
-    serve_blob(&state, &id).await
+fn azure_created_response() -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::CREATED;
+    insert_azure_common_headers(resp.headers_mut());
+    resp.headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    resp
 }
 
-async fn serve_blob(state: &CacheServerState, id: &str) -> Response {
+fn insert_azure_common_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::ETAG,
+        HeaderValue::from_static("\"0x8DC000000000001\""),
+    );
+    headers.insert(
+        header::LAST_MODIFIED,
+        HeaderValue::from_static("Wed, 01 Jan 2026 00:00:00 GMT"),
+    );
+    headers.insert(
+        "x-ms-blob-type",
+        HeaderValue::from_static("BlockBlob"),
+    );
+    headers.insert(
+        "x-ms-version",
+        HeaderValue::from_static("2021-12-02"),
+    );
+    if let Ok(req_id) = HeaderValue::from_str(&uuid::Uuid::new_v4().to_string()) {
+        headers.insert("x-ms-request-id", req_id);
+    }
+}
+
+async fn blob_get(
+    State(state): State<CacheServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    serve_blob(&state, &id, false, &headers).await
+}
+
+async fn blob_head(
+    State(state): State<CacheServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    serve_blob(&state, &id, true, &headers).await
+}
+
+fn parse_http_byte_range(headers: &HeaderMap, total_size: u64) -> Option<std::result::Result<(u64, u64), ()>> {
+    let raw = headers
+        .get(header::RANGE)
+        .or_else(|| headers.get("x-ms-range"))
+        .and_then(|v| v.to_str().ok())?;
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    let first_range = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first_range.split_once('-')?;
+    if total_size == 0 {
+        return Some(Err(()));
+    }
+    if start_s.trim().is_empty() {
+        let suffix: u64 = end_s.trim().parse().ok()?;
+        if suffix == 0 {
+            return Some(Err(()));
+        }
+        let start = total_size.saturating_sub(suffix);
+        return Some(Ok((start, total_size - 1)));
+    }
+    let start: u64 = start_s.trim().parse().ok()?;
+    if start >= total_size {
+        return Some(Err(()));
+    }
+    let end: u64 = if end_s.trim().is_empty() {
+        total_size - 1
+    } else {
+        end_s.trim().parse::<u64>().ok()?.min(total_size - 1)
+    };
+    if end < start {
+        return Some(Err(()));
+    }
+    Some(Ok((start, end)))
+}
+
+async fn serve_blob(
+    state: &CacheServerState,
+    id: &str,
+    head_only: bool,
+    req_headers: &HeaderMap,
+) -> Response {
     let entry = match state.db.get_cache_entry_by_id_or_cache_id(id) {
         Ok(Some(e)) => e,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     };
     let path = state.root_dir.join(&entry.rel_path);
-    let file = match tokio::fs::File::open(&path).await {
+    let total_size = entry.size_bytes;
+
+    if head_only {
+        if tokio::fs::metadata(&path).await.is_err() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::OK;
+        insert_azure_common_headers(resp.headers_mut());
+        resp.headers_mut()
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        if let Ok(len) = HeaderValue::from_str(&total_size.to_string()) {
+            resp.headers_mut().insert(header::CONTENT_LENGTH, len);
+        }
+        return resp;
+    }
+
+    let mut file = match tokio::fs::File::open(&path).await {
         Ok(f) => f,
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
+
+    if let Some(range_res) = parse_http_byte_range(req_headers, total_size) {
+        let (start, end) = match range_res {
+            Ok(pair) => pair,
+            Err(()) => {
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
+                    resp.headers_mut().insert(header::CONTENT_RANGE, cr);
+                }
+                return resp;
+            }
+        };
+        if file.seek(SeekFrom::Start(start)).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let chunk_len = end - start + 1;
+        let _ = state
+            .db
+            .record_cache_download(&entry.entry_id, chunk_len, now_ms());
+
+        let s = stream::unfold((file, chunk_len), |(mut f, remaining)| async move {
+            if remaining == 0 {
+                return None;
+            }
+            let to_read = (remaining as usize).min(64 * 1024);
+            let mut buf = vec![0u8; to_read];
+            match f.read(&mut buf).await {
+                Ok(0) | Err(_) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((
+                        Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                        (f, remaining.saturating_sub(n as u64)),
+                    ))
+                }
+            }
+        });
+
+        let mut resp = Response::new(Body::from_stream(s));
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+        insert_azure_common_headers(resp.headers_mut());
+        resp.headers_mut()
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_size}")) {
+            resp.headers_mut().insert(header::CONTENT_RANGE, cr);
+        }
+        if let Ok(len) = HeaderValue::from_str(&chunk_len.to_string()) {
+            resp.headers_mut().insert(header::CONTENT_LENGTH, len);
+        }
+        return resp;
+    }
+
     let _ = state
         .db
-        .record_cache_download(&entry.entry_id, entry.size_bytes, now_ms());
+        .record_cache_download(&entry.entry_id, total_size, now_ms());
 
     let s = stream::unfold(file, |mut f| async move {
         let mut buf = vec![0u8; 64 * 1024];
@@ -724,11 +1152,14 @@ async fn serve_blob(state: &CacheServerState, id: &str) -> Response {
 
     let mut resp = Response::new(Body::from_stream(s));
     *resp.status_mut() = StatusCode::OK;
+    insert_azure_common_headers(resp.headers_mut());
+    resp.headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    if let Ok(len) = HeaderValue::from_str(&entry.size_bytes.to_string()) {
+    if let Ok(len) = HeaderValue::from_str(&total_size.to_string()) {
         resp.headers_mut().insert(header::CONTENT_LENGTH, len);
     }
     resp
@@ -777,12 +1208,12 @@ fn parse_block_list_xml(xml: &str) -> Vec<String> {
 // Minimal Protobuf wire codec for Twirp CacheService v2
 // ---------------------------------------------------------------------------
 
-fn proto_response(bytes: Vec<u8>) -> Response {
+fn proto_response_with_ct(bytes: Vec<u8>, content_type: &'static str) -> Response {
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/proto"),
+        HeaderValue::from_static(content_type),
     );
     resp
 }

@@ -704,10 +704,19 @@ impl RunnerKitConfig {
             let trimmed = addr.trim();
             if !trimmed.is_empty() {
                 if trimmed.starts_with("unix://")
+                    || trimmed.starts_with("npipe://")
                     || trimmed.starts_with("tcp://")
                     || trimmed.starts_with("http://")
                 {
                     return trimmed.to_string();
+                }
+                if trimmed.starts_with(r"\\.\pipe\")
+                    || trimmed.starts_with("//./pipe/")
+                    || trimmed.contains(r"\pipe\")
+                {
+                    let clean = trimmed.replace('\\', "/");
+                    let stripped = clean.trim_start_matches('/');
+                    return format!("npipe:////{stripped}");
                 }
                 if cfg!(windows) || trimmed.contains(':') {
                     return format!("http://{trimmed}");
@@ -900,5 +909,16 @@ role = "worker"
         let mut bad_cfg: RunnerKitConfig = toml::from_str(worker_missing_hub).unwrap();
         bad_cfg.apply_defaults();
         assert!(bad_cfg.validate().is_err());
+    }
+
+    #[test]
+    fn control_endpoint_str_preserves_windows_named_pipe_uris() {
+        let paths = RuntimePaths::from_home(Path::new("/tmp/rk-test"), None);
+        let mut cfg = RunnerKitConfig::default_template();
+        cfg.node.control_addr = Some("npipe:////./pipe/runnerkit".to_string());
+        assert_eq!(cfg.control_endpoint_str(&paths), "npipe:////./pipe/runnerkit");
+
+        cfg.node.control_addr = Some(r"\\.\pipe\runnerkit".to_string());
+        assert_eq!(cfg.control_endpoint_str(&paths), "npipe:////./pipe/runnerkit");
     }
 }
