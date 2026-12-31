@@ -283,7 +283,11 @@ impl OskitRunner {
         let mut env: Vec<String> = env_map.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
         env.sort();
 
-        let cmd = resolve_runner_cmd(pool, jit_config);
+        let full_cmd = resolve_runner_cmd(pool, jit_config);
+        let (entrypoint, cmd) = match full_cmd.split_first() {
+            Some((prog, args)) => (Some(vec![prog.clone()]), Some(args.to_vec())),
+            None => (None, Some(Vec::new())),
+        };
 
         let mut labels = HashMap::new();
         labels.insert("io.oskit.ephemeral".to_string(), "true".to_string());
@@ -301,7 +305,8 @@ impl OskitRunner {
 
         ContainerCreateRequest {
             image: Some(pool.image.clone()),
-            cmd: Some(cmd),
+            entrypoint,
+            cmd,
             env: Some(env),
             attach_stdout: Some(true),
             attach_stderr: Some(true),
@@ -705,6 +710,9 @@ pub fn resolve_runner_cmd(pool: &PoolConfig, jit_config: &str) -> Vec<String> {
         PoolPlatform::Linux | PoolPlatform::Macos => {
             let sh_script = format!(
                 "set -e; \
+                 if [ \"$(id -u)\" = \"0\" ] && ! grep -q 'host\\.oskit\\.internal' /etc/hosts 2>/dev/null; then \
+                   printf '\\n10.88.0.2\\thost.oskit.internal\\n' >> /etc/hosts 2>/dev/null || true; \
+                 fi; \
                  if [ ! -s '{hook}' ]; then \
                    tmp='{hook}.tmp.'\"$$\"; \
                    printf '%s\\n' '{js}' > \"$tmp\" && chmod 0644 \"$tmp\" && mv -f \"$tmp\" '{hook}'; \

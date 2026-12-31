@@ -50,7 +50,41 @@ pub fn probe_host_resources() -> HostResources {
         };
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut st: MemoryStatusEx = unsafe { std::mem::zeroed() };
+        st.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 {
+            return HostResources {
+                total_cpus,
+                total_memory_mib: st.ull_total_phys / (1024 * 1024),
+                available_memory_mib: st.ull_avail_phys / (1024 * 1024),
+            };
+        }
+        return HostResources {
+            total_cpus,
+            total_memory_mib: 0,
+            available_memory_mib: 0,
+        };
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         HostResources {
             total_cpus,

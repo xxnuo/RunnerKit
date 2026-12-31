@@ -483,10 +483,11 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
         assert_eq!(r["Labels"]["io.runnerkit.node"], "test-node");
         assert_eq!(r["Labels"]["io.runnerkit.pool"], "linux-fast");
         assert_eq!(r["Labels"]["io.runnerkit.job_id"], "101");
+        let ep = r["Entrypoint"].as_array().unwrap();
+        assert_eq!(ep[0], "/bin/custom-runner");
         let cmd = r["Cmd"].as_array().unwrap();
-        assert_eq!(cmd[0], "/bin/custom-runner");
-        assert_eq!(cmd[1], "--jitconfig");
-        assert_eq!(cmd[2], "jit-token-1");
+        assert_eq!(cmd[0], "--jitconfig");
+        assert_eq!(cmd[1], "jit-token-1");
 
         let env: Vec<&str> = r["Env"]
             .as_array()

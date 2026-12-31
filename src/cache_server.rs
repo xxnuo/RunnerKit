@@ -1,7 +1,7 @@
 use crate::statedb::{now_ms, CacheEntryRecord, StateDb};
 use anyhow::Result;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
@@ -215,6 +215,7 @@ pub fn cache_router(state: CacheServerState) -> Router {
         )
         // Fallback normalizes duplicate slashes (`//twirp/...`, `//_apis/...`) and optional URL path prefixes.
         .fallback(fallback_normalized_dispatch)
+        .layer(DefaultBodyLimit::disable())
         .with_state(state)
 }
 
@@ -1349,4 +1350,96 @@ fn decode_v2_finalize_proto(buf: &[u8]) -> V2FinalizeReq {
         _ => {}
     });
     req
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn v2_blob_upload_exceeding_2mib_axum_default_limit_succeeds() {
+        let tmp = std::env::temp_dir().join(format!("rk-cache-large-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = StateDb::open(&tmp.join("state.db")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let state = CacheServerState::new(db, tmp.join("cache"), 10, base_url.clone()).unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, cache_router(state)).await;
+        });
+
+        let client = reqwest::Client::new();
+        let create_resp: serde_json::Value = client
+            .post(format!(
+                "{base_url}/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry"
+            ))
+            .json(&serde_json::json!({
+                "key": "large-rust-target-v1",
+                "version": "ver-sha256"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(create_resp["ok"], true);
+        let upload_url = create_resp["signed_upload_url"].as_str().unwrap();
+
+        // 5 MiB payload (> Axum's 2 MiB DefaultBodyLimit)
+        let payload = vec![0x5Au8; 5 * 1024 * 1024];
+        let put_status = client
+            .put(upload_url)
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(put_status, StatusCode::CREATED);
+
+        let fin_resp: serde_json::Value = client
+            .post(format!(
+                "{base_url}/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload"
+            ))
+            .json(&serde_json::json!({
+                "key": "large-rust-target-v1",
+                "version": "ver-sha256",
+                "size_bytes": payload.len()
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(fin_resp["ok"], true);
+
+        let dl_resp: serde_json::Value = client
+            .post(format!(
+                "{base_url}/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL"
+            ))
+            .json(&serde_json::json!({
+                "key": "large-rust-target-v1",
+                "version": "ver-sha256"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dl_resp["ok"], true);
+        let dl_bytes = client
+            .get(dl_resp["signed_download_url"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(dl_bytes.len(), payload.len());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

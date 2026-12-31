@@ -42,6 +42,7 @@ pub async fn run_daemon(
     tokio::spawn(async move {
         shutdown_signal().await;
         sn.notify_waiters();
+        sn.notify_one();
     });
     run_daemon_with_hooks(cfg, paths, opts, None, None, shutdown_notify, None).await
 }
@@ -56,6 +57,14 @@ pub async fn run_daemon_with_hooks(
     shutdown: Arc<Notify>,
     ready_tx: Option<tokio::sync::oneshot::Sender<BoundAddrs>>,
 ) -> Result<()> {
+    let (shutdown_tx, mut main_shutdown_rx) = tokio::sync::watch::channel(false);
+    {
+        let sw = shutdown.clone();
+        tokio::spawn(async move {
+            sw.notified().await;
+            let _ = shutdown_tx.send(true);
+        });
+    }
     paths.ensure_dirs()?;
     let started_at = Instant::now();
     let db = StateDb::open(&paths.state_db)?;
@@ -352,6 +361,9 @@ pub async fn run_daemon_with_hooks(
     let mut tasks = JoinSet::new();
 
     loop {
+        if *main_shutdown_rx.borrow() {
+            break;
+        }
         while tasks.try_join_next().is_some() {}
 
         if last_token_refresh.elapsed() > Duration::from_secs(1800) {
@@ -644,6 +656,9 @@ pub async fn run_daemon_with_hooks(
         };
 
         tokio::select! {
+            _ = main_shutdown_rx.changed() => {
+                break;
+            }
             _ = shutdown.notified() => {
                 break;
             }
@@ -693,6 +708,8 @@ async fn shutdown_signal() {
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
