@@ -1,176 +1,106 @@
 # RunnerKit v2
 
-OSKit-powered cross-OS ephemeral GitHub Actions self-hosted runner daemon with dual-layer caching (L1 CoW toolchain block volumes + L2 local `actions/cache` server), multi-pool CPU/RAM budget scheduling, and multi-node Fleet Hub/Worker clustering.
+基于 [OSKit](https://github.com/xxnuo/OSKit) 的跨系统阅后即焚 GitHub Actions 自托管 Runner 调度器。可将团队闲置的 Linux、macOS 与 Windows 设备组网为统一异构 CI 集群，提供亚秒至秒级 VM 热启动、L1/L2 双层编译缓存与实时 SSE Web 监控面板。
 
-## Key Capabilities
+![RunnerKit v2 集群监控面板预览](./docs/images/preview.png)
 
-- **Ephemeral VM isolation per job**: Every workflow job runs inside a fresh OSKit VM booted from a `SharedRam` copy-on-write warm snapshot (Linux, macOS, or Windows across `amd64` and `arm64`) and is destroyed immediately on exit. Orphan VMs from previous crashes are automatically reaped on daemon startup.
-- **Multi-repository discovery without wasted API quota**: Discovers queued jobs across personal repositories (`scope = "all"`), an organization (`scope = "org"`), or an explicit repository allowlist (`scope = "repos"`) using GraphQL + HTTP `ETag` conditional polling (`304 Not Modified` responses consume zero GitHub REST quota), plus optional HMAC-SHA256 GitHub Webhook (`workflow_job`) instant wakeup.
-- **Node-wide CPU/RAM budget & deferred JIT minting**: Evaluates host available memory (`reserve_memory_mib`), node `max_vcpus`/`max_memory_mib`, and per-pool `max_concurrency` before calling `generate-jitconfig`. Jobs waiting on local slots stay queued in GitHub without burning one-time JIT tokens or triggering retry cooldowns.
-- **Dual-layer persistent caching**:
-  - **L1 CoW Toolchain Block Volume**: Mounts a 64 GiB sparse OSKit `:cow` volume (`/cache` on Linux/macOS, `C:\cache` on Windows) pre-wired to `RUNNER_TOOL_CACHE`, `CARGO_HOME`, `RUSTUP_HOME`, `GRADLE_USER_HOME`, `GOMODCACHE`, `GOCACHE`, `PNPM_HOME`, `NPM_CONFIG_CACHE`, `SCCACHE_DIR`, `UV_CACHE_DIR`, and `HOMEBREW_CACHE`. Concurrent jobs get isolated writable overlays; clean exits (`exit 0`) atomically promote updated toolchains to the next generation.
-  - **L2 Local `actions/cache` Server**: Built-in high-speed cache service (`http://host.oskit.internal:17880/`) implementing v1 REST (`/_apis/artifactcache/*`), v2 Twirp (`github.actions.results.api.v1.CacheService/*` over JSON and Protobuf), and Azure Block Blob (`comp=block`, `comp=blocklist`, and `206 Partial Content` byte ranges) backed by `redb` metadata and automatic LRU eviction.
-  - **Transparent `Runner.Worker` interception**: Mints a valid 3-segment HS256 JWT carrying `Actions.Results:Read:Write` and `ac` scope claims, and injects a zero-dependency CommonJS preload hook via `NODE_OPTIONS` (alongside `ACTIONS_RUNNER_HOOK_JOB_STARTED`) so official `actions/cache@v3`, `actions/cache@v4`, `Swatinem/rust-cache`, and `actions/setup-*` steps always hit the local L2 cache even after `Runner.Worker` overwrites step environment variables.
-- **Heterogeneous Fleet & live SSE dashboard**: Connect idle Linux, macOS, and Windows machines into a unified CI cluster (`standalone`, `hub`, or `worker` roles) with an embedded dark-theme real-time SSE web dashboard and cross-node live job log streaming.
+## 核心特性
 
-## Architecture
+- **单任务阅后即焚 VM 隔离**：每个 Job 从 OSKit `SharedRam` 热快照启动独立临时虚拟机，任务结束即销毁并清理孤儿实例。
+- **零配额消耗任务发现**：支持 `all` / `org` / `repos` 范围，通过 GraphQL + HTTP `ETag` 条件轮询与可选 HMAC-SHA256 Webhook 实时唤醒。
+- **资源预算与延迟签发 JIT**：结合节点 `max_vcpus`、`max_memory_mib`、可用物理内存预留（`reserve_memory_mib`）和池并发上限准入，确认有槽位后再签发一次性 JIT Token。
+- **双层高速持久化缓存**：
+  - **L1 工具链 `:cow` 块卷**：挂载 64 GiB 稀疏原生文件系统卷（`/cache` 或 `C:\cache`），自动接管 Cargo、Rustup、Gradle、Go、pnpm/npm、sccache、uv、Homebrew 等目录，多并发隔离写入，`exit 0` 自动原子晋升。
+  - **L2 本地 `actions/cache` 服务**：内置 `:17880` 缓存服务（兼容 v1 REST、v2 Twirp JSON/Protobuf 与 Azure Block Blob 断点传输，支持自动 LRU 淘汰），并通过 `NODE_OPTIONS` 预加载钩子与 3 段式 HS256 JWT 自动重定向官方 `actions/cache@v3/v4` 与 `actions/setup-*`。
+- **多机异构集群与监控面板**：支持 `standalone` / `hub` / `worker` 三种角色，内嵌暗色实时 SSE Web 面板，聚合多节点负载、热启动指标、缓存命中率与跨节点实时任务日志。
 
-```text
-GitHub Actions (ETag Polling + HMAC Webhook)
-                    |
-                    v
-         +---------------------+       Fleet Heartbeat / Wakeup
-         |   RunnerKit Hub     |<------------------------------------+
-         |  + SSE Dashboard    |                                     |
-         +----------+----------+                                     |
-                    |                                                |
-     Local Control  | (unix://, npipe:////./pipe/runnerkit, tcp://)  |
-                    v                                                |
-         +---------------------+                           +---------+-----------+
-         |  runnerkit daemon   |                           |  runnerkit daemon   |
-         |  - redb state DB    |                           |  (Remote Workers:   |
-         |  - CPU/RAM budget   |                           |   Linux / macOS /   |
-         |  - L2 cache :17880  |                           |   Windows)          |
-         +----------+----------+                           +---------+-----------+
-                    | OSKit Engine API (v1.48 + warmup)              |
-                    v                                                v
-   +---------------------------------+              +---------------------------------+
-   | Ephemeral OSKit VM (Warm Boot)  |              | Ephemeral OSKit VM (Warm Boot)  |
-   | - L1 :cow volume (/cache, C:\)  |              | - L1 :cow volume (/cache, C:\)  |
-   | - NODE_OPTIONS preload redirect |              | - NODE_OPTIONS preload redirect |
-   | - Runner.Listener --jitconfig   |              | - Runner.Listener --jitconfig   |
-   +---------------------------------+              +---------------------------------+
-```
+## 安装与构建
 
-## Installation & 6-Platform Cross-Compilation
-
-### Native Install
-
-Linux and macOS:
+### 快速安装
 
 ```bash
+# Linux / macOS
 ./install.sh
-```
 
-Windows PowerShell:
-
-```powershell
+# Windows PowerShell
 .\install.ps1
 ```
 
-### Cross-Compile All 6 Targets
+### 从源码测试与 6 平台交叉构建
 
-Requires Rust and `cargo-zigbuild` (with targets `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-gnu`, `aarch64-pc-windows-gnullvm`, `aarch64-apple-darwin`, `x86_64-apple-darwin`):
+需要 Rust 与 `cargo-zigbuild`：
 
 ```bash
-# Run unit and end-to-end integration tests
-make test
-
-# Build all 6 platform release binaries into dist/
-make build-all
+make test       # 运行单元测试与真实 Node.js 缓存钩子集成测试
+make build-all  # 产物输出至 dist/（linux / windows / darwin × amd64 / arm64）
 ```
 
-Produced artifacts in `dist/`:
+## 快速开始
 
-| Artifact | Target Platform | Target Triple |
-| :--- | :--- | :--- |
-| `dist/runnerkit-linux-amd64` | Linux x86_64 (glibc >= 2.17) | `x86_64-unknown-linux-gnu` |
-| `dist/runnerkit-linux-arm64` | Linux ARM64 (glibc >= 2.17) | `aarch64-unknown-linux-gnu` |
-| `dist/runnerkit-windows-amd64.exe` | Windows x86_64 | `x86_64-pc-windows-gnu` |
-| `dist/runnerkit-windows-arm64.exe` | Windows ARM64 | `aarch64-pc-windows-gnullvm` |
-| `dist/runnerkit-darwin-arm64` | macOS Apple Silicon | `aarch64-apple-darwin` |
-| `dist/runnerkit-darwin-amd64` | macOS Intel | `x86_64-apple-darwin` |
+### 1. 准备 GitHub 鉴权
 
-## Quick Start
+在宿主机执行 `gh auth login`（默认开启 `github.gh_cli = true`），或通过环境变量 `RUNNERKIT_TOKEN` 提供具备仓库 `Administration (RW)` 与 `Actions (RO)` 权限的 Token。
 
-### 1. Authenticate GitHub Access
-
-Authenticate via GitHub CLI on the host (`gh auth login`, used automatically when `github.gh_cli = true`), or provide a PAT / fine-grained token with repository `Administration: Read and write` and `Actions: Read-only` permissions via `RUNNERKIT_TOKEN` (`github.token_env`) or `github.token_file`.
-
-### 2. Initialize Configuration and Register Pools
+### 2. 初始化并添加构建池
 
 ```bash
 runnerkit init
 
 runnerkit pool add \
-  --name linux-arm64-fast \
+  --name linux-x64 \
   --platform linux \
   --image 127.0.0.1:5000/oskit/gh-runner-linux:latest \
-  --labels self-hosted,linux,arm64 \
+  --labels self-hosted,linux,x64 \
   --cpus 4 \
   --memory-mib 6144 \
   --max-concurrency 2 \
-  --toolchain-volume rk-toolchain-linux-arm64 \
+  --toolchain-volume rk-toolchain-linux-amd64 \
   --toolchain-size-gb 64
-
-runnerkit pool list
 ```
 
-### 3. Start the Daemon or Install as an OS Service
+### 3. 启动守护进程或注册为系统服务
 
 ```bash
-# Foreground daemon (with optional embedded dashboard override)
+# 前台运行并启用 Web 监控面板（打开 http://127.0.0.1:9080）
 runnerkit daemon --dashboard-listen 127.0.0.1:9080
 
-# Or install as a background service:
-# - Linux: ~/.config/systemd/user/runnerkitd.service
-# - macOS: ~/Library/LaunchAgents/com.runnerkit.daemon.plist
-# - Windows: Scheduled Task "RunnerKit-Daemon" (S4U)
+# 或安装为后台服务（Linux systemd user / macOS LaunchAgent / Windows 计划任务）
 runnerkit service install
 runnerkit service status
 ```
 
-## Multi-Pool Configuration (`config.toml`)
+## 配置说明（`config.toml`）
 
-Default home directory: `~/.runnerkit` on Linux/macOS, `C:\RunnerKit` on Windows (override via `RUNNERKIT_HOME` or `--home`).
+默认配置目录为 `~/.runnerkit`（Windows 为 `C:\RunnerKit`，可通过 `--home` 或 `RUNNERKIT_HOME` 覆盖）：
 
 ```toml
 [node]
 name = "ci-hub-01"
-# Defaults to OSKIT_HOST / DOCKER_HOST, ~/.oskit/run/docker.sock on Unix, or \\.\pipe\oskit on Windows
-# oskit_endpoint = "unix:///var/run/oskit.sock"
 max_vcpus = 16
 max_memory_mib = 24576
 reserve_memory_mib = 4096
 local_actions_cache_max_gb = 80
 cache_listen_addr = "0.0.0.0:17880"
 cache_advertise_host = "host.oskit.internal"
-# Optional control endpoint override:
-# - Unix: "unix:///path/to/control.sock"
-# - Windows Named Pipe: "npipe:////./pipe/runnerkit"
-# - TCP: "http://127.0.0.1:17881"
 
 [github]
-# "all" (recent user/org repos via GraphQL), "org", or "repos"
-scope = "repos"
-repos = ["example-org/backend", "example-org/mobile"]
-exclude_repos = []
-recent_repos = 25
-include_orgs = true
+scope = "repos"                              # "all" | "org" | "repos"
+repos = ["example-org/backend"]
 poll_interval_secs = 5
-poll_concurrency = 8
-token_env = "RUNNERKIT_TOKEN"
 gh_cli = true
-# Optional instant webhook listener (verifies X-Hub-Signature-256)
-webhook_listen_addr = "0.0.0.0:17882"
-webhook_secret_env = "RUNNERKIT_WEBHOOK_SECRET"
+token_env = "RUNNERKIT_TOKEN"
 
 [dashboard]
 enabled = true
 listen_addr = "0.0.0.0:9080"
-# Optional admin token env required for mutating dashboard API calls (e.g. cache prune)
-auth_token_env = "RUNNERKIT_ADMIN_TOKEN"
 
 [fleet]
-# "standalone" | "hub" | "worker"
-role = "hub"
+role = "hub"                                 # "standalone" | "hub" | "worker"
 token_env = "RUNNERKIT_FLEET_TOKEN"
-heartbeat_interval_secs = 3
-node_ttl_secs = 15
 
 [[pools]]
 name = "linux-x64"
-platform = "linux"
+platform = "linux"                           # "linux" | "macos" | "windows"
 image = "127.0.0.1:5000/oskit/gh-runner-linux:latest"
 labels = ["self-hosted", "linux", "x64"]
 cpus = 4
@@ -179,127 +109,16 @@ max_concurrency = 2
 toolchain_volume = "rk-toolchain-linux-amd64"
 toolchain_size_gb = 64
 auto_warmup = true
-
-[[pools]]
-name = "macos-arm64"
-platform = "macos"
-image = "127.0.0.1:5000/oskit/gh-runner-macos:latest"
-labels = ["self-hosted", "macOS", "ARM64"]
-cpus = 4
-memory_mib = 8192
-max_concurrency = 1
-toolchain_volume = "rk-toolchain-macos-arm64"
-toolchain_size_gb = 64
-auto_warmup = true
-
-[[pools]]
-name = "windows-x64"
-platform = "windows"
-image = "127.0.0.1:5000/oskit/gh-runner-windows:latest"
-labels = ["self-hosted", "windows", "x64"]
-cpus = 4
-memory_mib = 8192
-max_concurrency = 1
-toolchain_volume = "rk-toolchain-windows-amd64"
-toolchain_size_gb = 64
-auto_warmup = true
-env = { NODE_OPTIONS = "--max-old-space-size=4096" }
 ```
 
-### Connecting a Remote Fleet Worker
+远程 Worker 节点只需将 `fleet.role` 设为 `"worker"`，配置 `hub_url`、`advertise_url` 及相同的 `RUNNERKIT_FLEET_TOKEN` 即可自动并入 Hub 面板并支持跨节点实时日志流。
 
-On each worker machine (Linux, macOS, or Windows), set `fleet.role = "worker"`, point `fleet.hub_url` to the Hub dashboard listener, and optionally set `fleet.advertise_url` so the Hub can proxy live job log streams from the worker:
-
-```toml
-[node]
-name = "ci-worker-macos-01"
-max_vcpus = 8
-max_memory_mib = 16384
-reserve_memory_mib = 4096
-
-[dashboard]
-enabled = true
-listen_addr = "0.0.0.0:9080"
-
-[fleet]
-role = "worker"
-hub_url = "http://runner-hub.example.internal:9080"
-advertise_url = "http://macos-worker-01.example.internal:9080"
-token_env = "RUNNERKIT_FLEET_TOKEN"
-heartbeat_interval_secs = 3
-node_ttl_secs = 15
-```
-
-Both Hub and Worker read the shared secret from `RUNNERKIT_FLEET_TOKEN` and authenticate heartbeats, wakeups, and cross-node log streams via `Authorization: Bearer <token>` / `X-RunnerKit-Token`.
-
-## Fleet Hub & SSE Monitoring Dashboard Endpoints
-
-When `[dashboard] enabled = true` (or when running `runnerkit dashboard --listen 127.0.0.1:9080`), the HTTP server exposes:
-
-- `GET /` — Embedded dark-theme real-time cluster dashboard UI
-- `GET /api/v1/health` — Liveness probe
-- `GET /api/v1/overview` — Aggregated cluster node health, vCPU/RAM budget utilization, job state counts, and L2 cache hit rate
-- `GET /api/v1/nodes` — Registered Hub and Worker node snapshots
-- `GET /api/v1/jobs` — Cluster-wide job history with queue wait, VM boot (`vm_boot_ms`), and execution duration (`duration_ms`)
-- `GET /api/v1/jobs/{node}/{job_id}/logs` — Fetch job log text (transparently proxied from remote workers)
-- `GET /api/v1/jobs/{node}/{job_id}/logs/stream` — Live SSE log stream for an active job
-- `GET /api/v1/cache` — Cluster-wide L2 `actions/cache` usage and hit/miss metrics
-- `POST /api/v1/cache/prune` — Trigger LRU cache eviction (`{"max_gb": 40}`)
-- `GET /api/v1/events/stream` — Real-time SSE cluster telemetry stream
-
-## CLI Reference
-
-All commands match `runnerkit --help`:
-
-```text
-runnerkit init [--home <DIR>] [--config <FILE>] [--force]
-
-runnerkit pool add \
-  --name <NAME> \
-  --image <OCI_IMAGE> \
-  [--platform <linux|windows|macos>] \
-  [--labels <CSV>] \
-  [--cpus <N>] \
-  [--memory-mib <MIB>] \
-  [--disk-gb <GB>] \
-  [--max-concurrency <N>] \
-  [--toolchain-volume <VOL>] \
-  [--toolchain-size-gb <GB>] \
-  [--no-auto-warmup] \
-  [--home <DIR>] [--config <FILE>]
-
-runnerkit pool list [--json] [--home <DIR>] [--config <FILE>]
-runnerkit pool remove --name <NAME> [--home <DIR>] [--config <FILE>]
-
-runnerkit daemon [--once] [--dry-run] [--dashboard-listen <ADDR>] [--home <DIR>] [--config <FILE>]
-runnerkit dashboard [--listen <ADDR>] [--home <DIR>] [--config <FILE>]
-
-runnerkit fleet nodes [--hub <URL>] [--json] [--home <DIR>] [--config <FILE>]
-
-runnerkit status [--json] [--home <DIR>] [--config <FILE>]
-runnerkit jobs [--limit <N>] [--json] [--home <DIR>] [--config <FILE>]
-runnerkit logs --job <JOB_ID> [-f|--follow] [--home <DIR>] [--config <FILE>]
-
-runnerkit cache status [--json] [--home <DIR>] [--config <FILE>]
-runnerkit cache prune [--max-gb <GB>] [--home <DIR>] [--config <FILE>]
-
-runnerkit service install [--home <DIR>] [--config <FILE>]
-runnerkit service start
-runnerkit service stop
-runnerkit service uninstall [--home <DIR>] [--config <FILE>]
-runnerkit service status
-```
-
-## Workflow Usage Example
+## Workflow 使用示例
 
 ```yaml
-name: Cross-Platform CI
-on: [push, pull_request]
-
 jobs:
-  test-matrix:
+  build:
     strategy:
-      fail-fast: false
       matrix:
         runs_on:
           - [self-hosted, linux, x64]
@@ -313,10 +132,20 @@ jobs:
         with:
           path: target
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-cargo-
       - run: cargo test --workspace
 ```
+
+## 常用命令与接口
+
+| 命令 / 接口 | 说明 |
+|---|---|
+| `runnerkit status` / `fleet nodes` | 查看本机或集群各节点算力、构建池与健康状态 |
+| `runnerkit jobs --limit 20` | 查看任务历史、`vm_boot_ms` 热启动耗时与退出码 |
+| `runnerkit logs --job <ID> -f` | 跟踪指定任务的实时 VM 日志输出 |
+| `runnerkit cache status` / `prune --max-gb 40` | 查看本地 L2 缓存命中率与手动触发 LRU 清理 |
+| `GET /` · `/api/v1/overview` · `/api/v1/events/stream` | Web 监控面板、集群指标与实时 SSE 遥测流 |
+
+开发约定与实战排障要点见 [`AGENTS.md`](AGENTS.md)。
 
 ## License
 
