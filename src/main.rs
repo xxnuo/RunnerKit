@@ -34,6 +34,10 @@ enum PlatformArg {
     Linux,
     Windows,
     Macos,
+    Android,
+    #[value(name = "openharmony", alias = "ohos")]
+    OpenHarmony,
+    Ios,
 }
 
 impl From<PlatformArg> for PoolPlatform {
@@ -42,6 +46,9 @@ impl From<PlatformArg> for PoolPlatform {
             PlatformArg::Linux => Self::Linux,
             PlatformArg::Windows => Self::Windows,
             PlatformArg::Macos => Self::Macos,
+            PlatformArg::Android => Self::Android,
+            PlatformArg::OpenHarmony => Self::OpenHarmony,
+            PlatformArg::Ios => Self::Ios,
         }
     }
 }
@@ -161,6 +168,7 @@ enum PoolCommands {
         config: Option<PathBuf>,
         #[arg(long)]
         name: String,
+        /// Target pool platform (linux|windows|macos|android|openharmony|ios)
         #[arg(long, value_enum)]
         platform: Option<PlatformArg>,
         #[arg(long)]
@@ -438,12 +446,12 @@ async fn main() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&cfg.pools)?);
                 } else {
                     println!(
-                        "{:<20} {:<8} {:<5} {:<9} {:<6} {:<26} IMAGE",
+                        "{:<20} {:<12} {:<5} {:<9} {:<6} {:<26} IMAGE",
                         "NAME", "OS", "CPUS", "MEM(MiB)", "MAX", "VOLUME"
                     );
                     for p in &cfg.pools {
                         println!(
-                            "{:<20} {:<8} {:<5} {:<9} {:<6} {:<26} {}",
+                            "{:<20} {:<12} {:<5} {:<9} {:<6} {:<26} {}",
                             p.name,
                             p.resolved_platform(),
                             p.cpus,

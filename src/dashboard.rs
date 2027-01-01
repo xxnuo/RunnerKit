@@ -123,7 +123,10 @@ impl StandaloneControlSource {
             .pools
             .into_iter()
             .map(|p| {
-                let oci_platform = crate::config::PoolPlatform::infer(&p.image, &p.labels)
+                let oci_platform = p
+                    .platform
+                    .parse::<crate::config::PoolPlatform>()
+                    .unwrap_or_else(|_| crate::config::PoolPlatform::infer(&p.image, &p.labels))
                     .oci_platform(&p.labels, &p.image);
                 FleetPoolSnapshot {
                     name: p.name,

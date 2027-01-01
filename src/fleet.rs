@@ -430,14 +430,22 @@ pub fn infer_affinity_platform(labels: &[String]) -> String {
             targets.iter().any(|t| s == *t)
         })
     };
-    let os = if has(&["windows", "win32", "win64"]) {
+    let os = if has(&["android"]) {
+        "android"
+    } else if has(&["openharmony", "ohos"]) {
+        "openharmony"
+    } else if has(&["ios", "ios-simulator", "iphoneos"]) {
+        "ios"
+    } else if has(&["windows", "win32", "win64"]) {
         "windows"
     } else if has(&["macos", "darwin", "osx"]) {
         "darwin"
     } else {
         "linux"
     };
-    let arch = if has(&["arm64", "aarch64"]) {
+    let arch = if os == "ios" && has(&["simulator", "ios-simulator", "iphonesimulator"]) {
+        "simulator"
+    } else if has(&["arm64", "aarch64"]) {
         "arm64"
     } else if has(&["x64", "amd64", "x86_64"]) {
         "amd64"
@@ -464,6 +472,8 @@ fn node_platforms(payload: &NodeHeartbeatPayload) -> Vec<String> {
             } else {
                 let os = if pool.platform.eq_ignore_ascii_case("macos") {
                     "darwin"
+                } else if pool.platform.eq_ignore_ascii_case("ohos") {
+                    "openharmony"
                 } else {
                     pool.platform.as_str()
                 };
@@ -1502,5 +1512,25 @@ mod tests {
         let peers_for_a = reg.cache_peers_for("worker-a", 23_000);
         let peer_names: Vec<&str> = peers_for_a.iter().map(|p| p.node_name.as_str()).collect();
         assert_eq!(peer_names, vec!["hub", "worker-b"]);
+    }
+
+    #[test]
+    fn infer_affinity_platform_handles_mobile_labels() {
+        assert_eq!(
+            infer_affinity_platform(&["self-hosted".into(), "android".into(), "amd64".into()]),
+            "android/amd64"
+        );
+        assert_eq!(
+            infer_affinity_platform(&["self-hosted".into(), "ohos".into(), "arm64".into()]),
+            "openharmony/arm64"
+        );
+        assert_eq!(
+            infer_affinity_platform(&["self-hosted".into(), "ios".into(), "simulator".into()]),
+            "ios/simulator"
+        );
+        assert_eq!(
+            infer_affinity_platform(&["self-hosted".into(), "ios".into(), "arm64".into()]),
+            "ios/arm64"
+        );
     }
 }

@@ -155,6 +155,10 @@ pub enum PoolPlatform {
     Linux,
     Windows,
     Macos,
+    Android,
+    #[serde(alias = "ohos")]
+    OpenHarmony,
+    Ios,
 }
 
 impl PoolPlatform {
@@ -163,28 +167,55 @@ impl PoolPlatform {
             Self::Linux => "linux",
             Self::Windows => "windows",
             Self::Macos => "macos",
+            Self::Android => "android",
+            Self::OpenHarmony => "openharmony",
+            Self::Ios => "ios",
         }
     }
 
     pub fn cache_mount_target(self) -> &'static str {
         match self {
-            Self::Linux | Self::Macos => "/cache",
+            Self::Linux | Self::Macos | Self::Android | Self::OpenHarmony | Self::Ios => "/cache",
             Self::Windows => r"C:\cache",
         }
     }
 
     pub fn default_fs(self) -> &'static str {
         match self {
-            Self::Linux => "ext4",
+            Self::Linux | Self::Android | Self::OpenHarmony => "ext4",
             Self::Windows => "ntfs",
-            Self::Macos => "apfs",
+            Self::Macos | Self::Ios => "apfs",
         }
     }
 
     pub fn infer(image: &str, labels: &[String]) -> Self {
         let lower_img = image.to_ascii_lowercase();
         let has_label = |needle: &str| labels.iter().any(|l| l.trim().eq_ignore_ascii_case(needle));
-        if has_label("windows") || lower_img.contains("windows") || lower_img.contains("win-") {
+        let has_img_token = |needle: &str| {
+            lower_img
+                .split(['/', ':', '-', '_', '.'])
+                .any(|tok| tok == needle)
+        };
+        if has_label("android") || lower_img.contains("android") {
+            Self::Android
+        } else if has_label("openharmony")
+            || has_label("ohos")
+            || lower_img.contains("openharmony")
+            || has_img_token("ohos")
+        {
+            Self::OpenHarmony
+        } else if has_label("ios")
+            || has_label("ios-simulator")
+            || has_label("iphoneos")
+            || has_img_token("ios")
+            || lower_img.contains("iphonesimulator")
+            || lower_img.contains("iphoneos")
+        {
+            Self::Ios
+        } else if has_label("windows")
+            || lower_img.contains("windows")
+            || lower_img.contains("win-")
+        {
             Self::Windows
         } else if has_label("macos")
             || has_label("darwin")
@@ -203,6 +234,9 @@ impl PoolPlatform {
             Self::Linux => "linux",
             Self::Windows => "windows",
             Self::Macos => "darwin",
+            Self::Android => "android",
+            Self::OpenHarmony => "openharmony",
+            Self::Ios => "ios",
         };
         let lower_img = image.to_ascii_lowercase();
         let has_label = |targets: &[&str]| {
@@ -219,15 +253,57 @@ impl PoolPlatform {
             || lower_img.contains("x86_64")
             || lower_img.contains("-x64")
             || lower_img.contains("_x64");
-        let host_arch = crate::fleet::host_arch_name();
-        let arch = if is_arm {
-            "arm64"
-        } else if is_amd {
-            "amd64"
-        } else {
-            host_arch.as_str()
+
+        let arch = match self {
+            Self::Ios => {
+                let is_sim = has_label(&["simulator", "ios-simulator", "iphonesimulator", "sim"])
+                    || lower_img.contains("simulator")
+                    || lower_img.contains("simctl");
+                let is_device_arm = is_arm || has_label(&["device", "iphoneos"]);
+                if is_sim {
+                    "simulator".to_string()
+                } else if is_device_arm {
+                    "arm64".to_string()
+                } else {
+                    "simulator".to_string()
+                }
+            }
+            Self::OpenHarmony => {
+                if is_amd {
+                    "amd64".to_string()
+                } else {
+                    "arm64".to_string()
+                }
+            }
+            _ => {
+                if is_arm {
+                    "arm64".to_string()
+                } else if is_amd {
+                    "amd64".to_string()
+                } else {
+                    crate::fleet::host_arch_name()
+                }
+            }
         };
         format!("{os}/{arch}")
+    }
+}
+
+impl std::str::FromStr for PoolPlatform {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "linux" => Ok(Self::Linux),
+            "windows" | "win" | "win32" | "win64" => Ok(Self::Windows),
+            "macos" | "darwin" | "osx" => Ok(Self::Macos),
+            "android" => Ok(Self::Android),
+            "openharmony" | "ohos" => Ok(Self::OpenHarmony),
+            "ios" => Ok(Self::Ios),
+            other => bail!(
+                "unsupported pool platform {other:?} (expected linux|windows|macos|android|openharmony|ios)"
+            ),
+        }
     }
 }
 
@@ -1020,5 +1096,122 @@ role = "worker"
 
         cfg.fleet.advertise_url = Some("http://127.0.0.1:9080".into());
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn mobile_platforms_parse_infer_oci_and_validate() {
+        assert_eq!(
+            "android".parse::<PoolPlatform>().unwrap(),
+            PoolPlatform::Android
+        );
+        assert_eq!(
+            "openharmony".parse::<PoolPlatform>().unwrap(),
+            PoolPlatform::OpenHarmony
+        );
+        assert_eq!(
+            "ohos".parse::<PoolPlatform>().unwrap(),
+            PoolPlatform::OpenHarmony
+        );
+        assert_eq!("ios".parse::<PoolPlatform>().unwrap(), PoolPlatform::Ios);
+        assert!("solaris".parse::<PoolPlatform>().is_err());
+
+        assert_eq!(PoolPlatform::Android.cache_mount_target(), "/cache");
+        assert_eq!(PoolPlatform::OpenHarmony.cache_mount_target(), "/cache");
+        assert_eq!(PoolPlatform::Ios.cache_mount_target(), "/cache");
+        assert_eq!(PoolPlatform::Android.default_fs(), "ext4");
+        assert_eq!(PoolPlatform::OpenHarmony.default_fs(), "ext4");
+        assert_eq!(PoolPlatform::Ios.default_fs(), "apfs");
+
+        // Inference should detect mobile platforms without false positives on "axios"/"bios".
+        assert_eq!(
+            PoolPlatform::infer("oskit/android:15-amd64", &["self-hosted".into()]),
+            PoolPlatform::Android
+        );
+        assert_eq!(
+            PoolPlatform::infer("oskit/ohos:5.0-arm64", &["self-hosted".into()]),
+            PoolPlatform::OpenHarmony
+        );
+        assert_eq!(
+            PoolPlatform::infer("oskit/ios-simulator:18", &["self-hosted".into()]),
+            PoolPlatform::Ios
+        );
+        assert_eq!(
+            PoolPlatform::infer("oskit/axios-linux:latest", &["self-hosted".into()]),
+            PoolPlatform::Linux
+        );
+
+        // OCI platform derivation across all mobile targets.
+        assert_eq!(
+            PoolPlatform::Android
+                .oci_platform(&["android".into(), "amd64".into()], "oskit/android"),
+            "android/amd64"
+        );
+        assert_eq!(
+            PoolPlatform::Android
+                .oci_platform(&["android".into(), "arm64".into()], "oskit/android"),
+            "android/arm64"
+        );
+        assert_eq!(
+            PoolPlatform::OpenHarmony.oci_platform(&["openharmony".into()], "oskit/ohos:5.0"),
+            "openharmony/arm64"
+        );
+        assert_eq!(
+            PoolPlatform::OpenHarmony
+                .oci_platform(&["ohos".into(), "x64".into()], "oskit/ohos:5.0"),
+            "openharmony/amd64"
+        );
+        assert_eq!(
+            PoolPlatform::Ios.oci_platform(&["ios".into(), "simulator".into()], "oskit/ios:18"),
+            "ios/simulator"
+        );
+        assert_eq!(
+            PoolPlatform::Ios.oci_platform(&["ios".into(), "arm64".into()], "oskit/ios:18"),
+            "ios/arm64"
+        );
+
+        // TOML parsing with alias "ohos" and explicit mobile platforms.
+        let raw = r#"
+[node]
+name = "mobile-builder-01"
+max_vcpus = 16
+max_memory_mib = 32768
+reserve_memory_mib = 2048
+
+[[pools]]
+name = "android-x64"
+platform = "android"
+image = "127.0.0.1:5000/oskit/android:15-amd64"
+labels = ["self-hosted", "android", "amd64"]
+cpus = 4
+memory_mib = 4096
+toolchain_volume = "rk-toolchain-android"
+
+[[pools]]
+name = "ohos-arm64"
+platform = "ohos"
+image = "127.0.0.1:5000/oskit/openharmony:5.0-arm64"
+labels = ["self-hosted", "openharmony", "arm64"]
+cpus = 4
+memory_mib = 4096
+toolchain_volume = "rk-toolchain-ohos"
+
+[[pools]]
+name = "ios-sim"
+platform = "ios"
+image = "127.0.0.1:5000/oskit/ios-simulator:18"
+labels = ["self-hosted", "ios", "simulator"]
+cpus = 4
+memory_mib = 4096
+toolchain_volume = "rk-toolchain-ios"
+"#;
+        let mut cfg: RunnerKitConfig = toml::from_str(raw).unwrap();
+        cfg.apply_defaults();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.pools[0].resolved_platform(), PoolPlatform::Android);
+        assert_eq!(cfg.pools[0].oci_platform(), "android/amd64");
+        assert_eq!(cfg.pools[1].resolved_platform(), PoolPlatform::OpenHarmony);
+        assert_eq!(cfg.pools[1].oci_platform(), "openharmony/arm64");
+        assert_eq!(cfg.pools[2].resolved_platform(), PoolPlatform::Ios);
+        assert_eq!(cfg.pools[2].oci_platform(), "ios/simulator");
     }
 }

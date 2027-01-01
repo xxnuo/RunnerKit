@@ -501,7 +501,11 @@ impl OskitRunner {
                 let platform = pool.resolved_platform();
                 let dst_dir = match platform {
                     PoolPlatform::Windows => r"C:\Windows\Temp",
-                    PoolPlatform::Linux | PoolPlatform::Macos => "/tmp",
+                    PoolPlatform::Linux
+                    | PoolPlatform::Macos
+                    | PoolPlatform::Android
+                    | PoolPlatform::OpenHarmony
+                    | PoolPlatform::Ios => "/tmp",
                 };
                 let tar_bytes = build_cache_hooks_tar(platform);
                 if let Err(err) = self.client.put_archive(&cid, dst_dir, tar_bytes).await {
@@ -733,14 +737,22 @@ fn format_capped_log_line(prefix: &str, line: &str) -> String {
 pub fn cache_hook_path(platform: PoolPlatform) -> &'static str {
     match platform {
         PoolPlatform::Windows => WINDOWS_CACHE_HOOK_PATH,
-        PoolPlatform::Linux | PoolPlatform::Macos => POSIX_CACHE_HOOK_PATH,
+        PoolPlatform::Linux
+        | PoolPlatform::Macos
+        | PoolPlatform::Android
+        | PoolPlatform::OpenHarmony
+        | PoolPlatform::Ios => POSIX_CACHE_HOOK_PATH,
     }
 }
 
 pub fn job_hook_path(platform: PoolPlatform) -> &'static str {
     match platform {
         PoolPlatform::Windows => WINDOWS_JOB_HOOK_PATH,
-        PoolPlatform::Linux | PoolPlatform::Macos => POSIX_JOB_HOOK_PATH,
+        PoolPlatform::Linux
+        | PoolPlatform::Macos
+        | PoolPlatform::Android
+        | PoolPlatform::OpenHarmony
+        | PoolPlatform::Ios => POSIX_JOB_HOOK_PATH,
     }
 }
 
@@ -805,7 +817,11 @@ pub fn build_cache_hooks_tar(platform: PoolPlatform) -> Vec<u8> {
                 WINDOWS_JOB_HOOK_CMD.as_bytes(),
             );
         }
-        PoolPlatform::Linux | PoolPlatform::Macos => {
+        PoolPlatform::Linux
+        | PoolPlatform::Macos
+        | PoolPlatform::Android
+        | PoolPlatform::OpenHarmony
+        | PoolPlatform::Ios => {
             append_ustar_file(
                 &mut out,
                 "rk-job-started.sh",
@@ -863,7 +879,11 @@ pub fn build_cache_env(
     let mut env = HashMap::new();
     let sep = match platform {
         PoolPlatform::Windows => "\\",
-        PoolPlatform::Linux | PoolPlatform::Macos => "/",
+        PoolPlatform::Linux
+        | PoolPlatform::Macos
+        | PoolPlatform::Android
+        | PoolPlatform::OpenHarmony
+        | PoolPlatform::Ios => "/",
     };
     let root = platform.cache_mount_target();
     let join = |sub: &str| format!("{root}{sep}{sub}");
@@ -879,6 +899,11 @@ pub fn build_cache_env(
     env.insert("SCCACHE_DIR".to_string(), join("sccache"));
     env.insert("UV_CACHE_DIR".to_string(), join("uv"));
     env.insert("HOMEBREW_CACHE".to_string(), join("homebrew"));
+    if platform == PoolPlatform::Android {
+        env.insert("ANDROID_USER_HOME".to_string(), join("android"));
+    } else if platform == PoolPlatform::OpenHarmony {
+        env.insert("OHPM_CACHE_DIR".to_string(), join("ohpm"));
+    }
 
     let normalized_url = if cache_base_url.ends_with('/') {
         cache_base_url.to_string()
@@ -957,7 +982,11 @@ pub fn resolve_runner_cmd(pool: &PoolConfig, jit_config: &str) -> Vec<String> {
                 encoded,
             ]
         }
-        PoolPlatform::Linux | PoolPlatform::Macos => {
+        PoolPlatform::Linux
+        | PoolPlatform::Macos
+        | PoolPlatform::Android
+        | PoolPlatform::OpenHarmony
+        | PoolPlatform::Ios => {
             let sh_script = format!(
                 "set -e; \
                  if [ \"$(id -u)\" = \"0\" ] && ! grep -q 'host\\.oskit\\.internal' /etc/hosts 2>/dev/null; then \
@@ -1148,5 +1177,58 @@ mod tests {
         let capped = format_capped_log_line("[stderr] ", &huge);
         assert!(capped.ends_with(" [truncated]\n"));
         assert!(capped.len() <= MAX_LOG_LINE_BYTES + 32);
+    }
+
+    #[test]
+    fn mobile_platforms_use_posix_cache_mounts_and_runner_commands() {
+        for platform in [
+            PoolPlatform::Android,
+            PoolPlatform::OpenHarmony,
+            PoolPlatform::Ios,
+        ] {
+            let env = build_cache_env(platform, "http://host.oskit.internal:17880", "tok");
+            assert_eq!(
+                env.get("RUNNER_TOOL_CACHE").map(String::as_str),
+                Some("/cache/toolcache")
+            );
+            assert_eq!(cache_hook_path(platform), POSIX_CACHE_HOOK_PATH);
+            assert_eq!(job_hook_path(platform), POSIX_JOB_HOOK_PATH);
+            let pool = PoolConfig {
+                name: format!("pool-{}", platform.as_str()),
+                platform: Some(platform),
+                image: format!("oskit/{}:latest", platform.as_str()),
+                labels: vec!["self-hosted".into(), platform.as_str().into()],
+                cpus: 4,
+                memory_mib: 4096,
+                disk_gb: None,
+                max_concurrency: 1,
+                toolchain_volume: "vol".into(),
+                toolchain_size_gb: 64,
+                runner_cmd: None,
+                env: HashMap::new(),
+                auto_warmup: false,
+            };
+            let cmd = resolve_runner_cmd(&pool, "jit-token");
+            assert_eq!(cmd[0], "/bin/sh");
+            assert_eq!(cmd.last().map(String::as_str), Some("jit-token"));
+        }
+        let android_env = build_cache_env(
+            PoolPlatform::Android,
+            "http://host.oskit.internal:17880",
+            "tok",
+        );
+        assert_eq!(
+            android_env.get("ANDROID_USER_HOME").map(String::as_str),
+            Some("/cache/android")
+        );
+        let ohos_env = build_cache_env(
+            PoolPlatform::OpenHarmony,
+            "http://host.oskit.internal:17880",
+            "tok",
+        );
+        assert_eq!(
+            ohos_env.get("OHPM_CACHE_DIR").map(String::as_str),
+            Some("/cache/ohpm")
+        );
     }
 }
