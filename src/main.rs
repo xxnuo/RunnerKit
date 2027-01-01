@@ -57,10 +57,20 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Manage runner pools in config.toml
+    /// Manage runner pools in config.toml and trigger manual pool warmup
     Pool {
         #[command(subcommand)]
         action: PoolCommands,
+    },
+    /// Node maintenance controls (drain / resume)
+    Node {
+        #[command(subcommand)]
+        action: NodeCommands,
+    },
+    /// Manage running jobs on this node
+    Job {
+        #[command(subcommand)]
+        action: JobCommands,
     },
     /// Run the unified RunnerKit v2 daemon
     Daemon {
@@ -189,6 +199,46 @@ enum PoolCommands {
         config: Option<PathBuf>,
         #[arg(long)]
         name: String,
+    },
+    /// Manually trigger L1 volume & snapshot warmup on a running daemon pool
+    Warmup {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum NodeCommands {
+    /// Enter maintenance drain mode (stop claiming new jobs while active VMs finish)
+    Drain {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Resume normal job scheduling after maintenance drain
+    Resume {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum JobCommands {
+    /// Cancel a running job on this node and terminate its ephemeral VM
+    Cancel {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        job: u64,
     },
 }
 
@@ -414,6 +464,34 @@ async fn main() -> Result<()> {
                 cfg.save(&paths.config_file)?;
                 println!("Removed pool {name:?} from {}", paths.config_file.display());
             }
+            PoolCommands::Warmup { home, config, name } => {
+                let paths = resolve_paths(home, config)?;
+                let client = control_client_for(&paths)?;
+                client.trigger_pool_warmup(&name).await?;
+                println!("Triggered manual warmup for pool {name:?}");
+            }
+        },
+        Commands::Node { action } => match action {
+            NodeCommands::Drain { home, config } => {
+                let paths = resolve_paths(home, config)?;
+                let client = control_client_for(&paths)?;
+                let draining = client.set_draining(true).await?;
+                println!("Node maintenance drain enabled (draining={draining})");
+            }
+            NodeCommands::Resume { home, config } => {
+                let paths = resolve_paths(home, config)?;
+                let client = control_client_for(&paths)?;
+                let draining = client.set_draining(false).await?;
+                println!("Node scheduling resumed (draining={draining})");
+            }
+        },
+        Commands::Job { action } => match action {
+            JobCommands::Cancel { home, config, job } => {
+                let paths = resolve_paths(home, config)?;
+                let client = control_client_for(&paths)?;
+                client.cancel_job(job).await?;
+                println!("Sent cancel signal for running job #{job}");
+            }
         },
         Commands::Daemon {
             home,
@@ -598,10 +676,11 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
                 println!(
-                    "Node: {} (uptime {}s, service={})",
+                    "Node: {} (uptime {}s, service={}, mode={})",
                     st.node_name,
                     st.uptime_secs,
-                    service::status()
+                    service::status(),
+                    if st.draining { "draining" } else { "active" }
                 );
                 println!(
                     "Budget: vCPU {}/{} | RAM {}/{} MiB (host avail {} MiB, reserve {} MiB)",
@@ -623,13 +702,15 @@ async fn main() -> Result<()> {
                     st.jobs.failed
                 );
                 println!(
-                    "L2 Cache: {} / {} GiB ({} entries, hits={}, misses={}, hit_rate={:.1}%)",
+                    "L2 Cache: {} / {} GiB ({} entries, hits={}, misses={}, hit_rate={:.1}%, upstream_hits={}, upstream_fetched={})",
                     human_bytes(st.cache.total_bytes),
                     st.cache.max_gb,
                     st.cache.entry_count,
                     st.cache.hits,
                     st.cache.misses,
-                    st.cache.hit_rate * 100.0
+                    st.cache.hit_rate * 100.0,
+                    st.cache.upstream_hits,
+                    human_bytes(st.cache.upstream_bytes_fetched)
                 );
                 println!(
                     "{:<20} {:<8} {:<9} {:<9} {:<26} LABELS",
@@ -748,12 +829,14 @@ async fn main() -> Result<()> {
                         st.entry_count
                     );
                     println!(
-                        "Hits: {} | Misses: {} | Hit Rate: {:.1}% | Served: {} | Stored: {}",
+                        "Hits: {} | Misses: {} | Hit Rate: {:.1}% | Served: {} | Stored: {} | Upstream Hits: {} ({})",
                         st.hits,
                         st.misses,
                         st.hit_rate * 100.0,
                         human_bytes(st.bytes_served),
-                        human_bytes(st.bytes_stored)
+                        human_bytes(st.bytes_stored),
+                        st.upstream_hits,
+                        human_bytes(st.upstream_bytes_fetched)
                     );
                 }
             }

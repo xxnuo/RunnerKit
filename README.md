@@ -142,7 +142,10 @@ jobs:
 | `runnerkit status` / `fleet nodes` | 查看本机或集群各节点算力、构建池与健康状态 |
 | `runnerkit jobs --limit 20` | 查看任务历史、`vm_boot_ms` 热启动耗时与退出码 |
 | `runnerkit logs --job <ID> -f` | 跟踪指定任务的实时 VM 日志输出 |
-| `runnerkit cache status` / `prune --max-gb 40` | 查看本地 L2 缓存命中率与手动触发 LRU 清理 |
+| `runnerkit cache status` / `prune --max-gb 40` | 查看本地 L2 缓存命中率、跨节点回源统计与手动触发 LRU 清理 |
+| `runnerkit node drain` / `node resume` | 进入或退出节点维护排空模式（停止接新单，等待在跑 VM 完成） |
+| `runnerkit pool warmup --name <POOL>` | 手动触发指定构建池 L1 卷与热快照预热 |
+| `runnerkit job cancel --job <ID>` | 立即取消运行中任务、终止临时 VM 并释放预算 |
 | `GET /` · `/api/v1/overview` · `/api/v1/events/stream` | Web 监控面板、集群指标与实时 SSE 遥测流 |
 
 开发约定与实战排障要点见 [`AGENTS.md`](AGENTS.md)。

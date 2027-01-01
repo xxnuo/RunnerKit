@@ -335,6 +335,7 @@ mod tests {
                 cache_listen_addr: "127.0.0.1:0".into(),
                 cache_advertise_host: "127.0.0.1".into(),
                 cache_auth_token_env: None,
+                cache_pull_through: true,
                 control_addr: None,
             },
             github: GitHubConfig {

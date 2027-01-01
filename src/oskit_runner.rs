@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 pub const POSIX_CACHE_HOOK_PATH: &str = "/tmp/rk-cache-hook.cjs";
 pub const WINDOWS_CACHE_HOOK_PATH: &str = r"C:\Windows\Temp\rk-cache-hook.cjs";
@@ -89,6 +89,7 @@ pub struct JobRunResult {
     pub duration_ms: u64,
     pub exit_code: i64,
     pub log_path: String,
+    pub cancelled: bool,
 }
 
 #[derive(Clone)]
@@ -191,6 +192,19 @@ impl OskitRunner {
     /// Ensures the pool's L1 named block volume exists, and optionally pulls & warms up snapshot.
     /// Returns the actual warmup readiness state so callers can report status and schedule retries.
     pub async fn prepare_pool(&self, pool: &PoolConfig) -> Result<PoolWarmupState> {
+        self.prepare_pool_inner(pool, false).await
+    }
+
+    /// Manually triggers L1 volume check, image pull, and snapshot warmup regardless of `auto_warmup`.
+    pub async fn warmup_pool_now(&self, pool: &PoolConfig) -> Result<PoolWarmupState> {
+        self.prepare_pool_inner(pool, true).await
+    }
+
+    async fn prepare_pool_inner(
+        &self,
+        pool: &PoolConfig,
+        manual_trigger: bool,
+    ) -> Result<PoolWarmupState> {
         let platform = pool.resolved_platform();
         let vol_req = VolumeCreateRequest::oskit_block(
             &pool.toolchain_volume,
@@ -231,7 +245,7 @@ impl OskitRunner {
             }
         }
 
-        if !pool.auto_warmup {
+        if !pool.auto_warmup && !manual_trigger {
             return Ok(PoolWarmupState {
                 ready: false,
                 last_error: None,
@@ -393,6 +407,33 @@ impl OskitRunner {
     where
         F: FnOnce(&str, u64, &str) + Send,
     {
+        self.run_job_cancellable(
+            pool,
+            job,
+            runner_name,
+            jit_config,
+            cache_base_url,
+            None,
+            on_started,
+        )
+        .await
+    }
+
+    /// Creates, boots, streams logs, waits exit code (or operator cancellation), and removes the ephemeral VM.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_job_cancellable<F>(
+        &self,
+        pool: &PoolConfig,
+        job: &QueuedJob,
+        runner_name: &str,
+        jit_config: &str,
+        cache_base_url: &str,
+        mut cancel_rx: Option<watch::Receiver<bool>>,
+        on_started: F,
+    ) -> Result<JobRunResult>
+    where
+        F: FnOnce(&str, u64, &str) + Send,
+    {
         let start_total = Instant::now();
         let runtime_token = match self.cache_auth_secret.as_deref() {
             Some(secret) => mint_runtime_jwt_with_secret(secret),
@@ -409,12 +450,35 @@ impl OskitRunner {
         let oci_platform = pool.oci_platform();
         let container_name = format!("rk-{}-{}", pool.name, job.id);
 
+        if cancel_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false) {
+            return Ok(JobRunResult {
+                container_id: String::new(),
+                vm_boot_ms: 0,
+                duration_ms: start_total.elapsed().as_millis() as u64,
+                exit_code: -1,
+                log_path: String::new(),
+                cancelled: true,
+            });
+        }
+
         let created = self
             .client
             .create_container(Some(&container_name), Some(&oci_platform), &req)
             .await
             .with_context(|| format!("create_container failed for job #{}", job.id))?;
         let cid = created.id;
+
+        if cancel_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false) {
+            let _ = self.client.remove_container(&cid, true, false).await;
+            return Ok(JobRunResult {
+                container_id: cid,
+                vm_boot_ms: 0,
+                duration_ms: start_total.elapsed().as_millis() as u64,
+                exit_code: -1,
+                log_path: String::new(),
+                cancelled: true,
+            });
+        }
 
         if let Err(err) = self.client.start_container(&cid).await {
             let _ = self.client.remove_container(&cid, true, false).await;
@@ -466,8 +530,44 @@ impl OskitRunner {
             stream_container_logs(&client_for_logs, &cid_for_logs, &log_path_clone, tx).await;
         });
 
-        let wait_res = self.client.wait_container(&cid).await;
-        if tokio::time::timeout(std::time::Duration::from_secs(5), &mut log_task)
+        let mut cancelled = false;
+        let wait_res = tokio::select! {
+            res = self.client.wait_container(&cid) => Some(res),
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                cancelled = true;
+                None
+            }
+        };
+
+        if cancelled {
+            tracing::info!(
+                "[runnerkit:{}] cancelling job #{}, stopping/killing ephemeral VM {cid}",
+                self.node_name,
+                job.id
+            );
+            let stop_ok = matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    self.client.stop_container(&cid, Some(2)),
+                )
+                .await,
+                Ok(Ok(()))
+            );
+            if !stop_ok {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    self.client.kill_container(&cid, Some("SIGKILL")),
+                )
+                .await;
+            }
+        }
+
+        let log_grace = if cancelled {
+            std::time::Duration::from_millis(500)
+        } else {
+            std::time::Duration::from_secs(5)
+        };
+        if tokio::time::timeout(log_grace, &mut log_task)
             .await
             .is_err()
         {
@@ -485,14 +585,40 @@ impl OskitRunner {
         }
 
         let duration_ms = start_total.elapsed().as_millis() as u64;
-        let wait = wait_res.with_context(|| format!("wait_container {cid} failed"))?;
+        if cancelled {
+            return Ok(JobRunResult {
+                container_id: cid,
+                vm_boot_ms,
+                duration_ms,
+                exit_code: -1,
+                log_path: log_path_str,
+                cancelled: true,
+            });
+        }
+        let wait = wait_res
+            .expect("wait_res present when not cancelled")
+            .with_context(|| format!("wait_container {cid} failed"))?;
         Ok(JobRunResult {
             container_id: cid,
             vm_boot_ms,
             duration_ms,
             exit_code: wait.status_code,
             log_path: log_path_str,
+            cancelled: false,
         })
+    }
+}
+
+async fn wait_for_cancel(rx_opt: &mut Option<watch::Receiver<bool>>) {
+    let Some(rx) = rx_opt.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+            return;
+        }
     }
 }
 

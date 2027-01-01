@@ -3,7 +3,7 @@ use crate::cache_server::{cache_router, CacheServerState};
 use crate::config::{FleetRole, PoolConfig, RunnerKitConfig, RuntimePaths};
 use crate::control::{bind_control_listener, control_router, ControlState};
 use crate::dashboard::{dashboard_router, DashboardState, LocalNodeSource, LocalSource};
-use crate::fleet::{run_worker_heartbeat_loop, spawn_hub_wakeup_push, FleetRegistry};
+use crate::fleet::{run_worker_heartbeat_loop, FleetRegistry};
 use crate::github::{GitHubClient, QueuedJob};
 use crate::matcher::matching_pools;
 use crate::oskit_runner::{LogHub, OskitRunner, PoolWarmupState};
@@ -11,10 +11,11 @@ use crate::statedb::{now_ms, ClaimDecision, StateDb, DEFAULT_MAX_RETAINED_JOBS};
 use crate::webhook::{webhook_router, WebhookRepoFilter, WebhookState};
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::{Id as TaskId, JoinSet};
 
 const DEFERRED_JOB_TTL: Duration = Duration::from_secs(600);
@@ -23,6 +24,138 @@ const MAX_DEFERRED_JOBS: usize = 256;
 struct DeferredJob {
     job: QueuedJob,
     first_deferred_at: Instant,
+}
+
+/// Deficit Round-Robin (DRR) fair deferred job queue bucketed by repository.
+/// Prevents a single repository flooding matrix jobs from starving other repositories,
+/// while preserving per-repo FIFO order, TTL expiry, bounded capacity, and poll reconciliation.
+pub struct DrrDeferredQueue {
+    buckets: HashMap<String, VecDeque<DeferredJob>>,
+    active_repos: VecDeque<String>,
+    deficits: HashMap<String, u32>,
+    job_ids: HashSet<u64>,
+    max_jobs: usize,
+    ttl: Duration,
+}
+
+impl DrrDeferredQueue {
+    pub fn new(max_jobs: usize, ttl: Duration) -> Self {
+        Self {
+            buckets: HashMap::new(),
+            active_repos: VecDeque::new(),
+            deficits: HashMap::new(),
+            job_ids: HashSet::new(),
+            max_jobs,
+            ttl,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.job_ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.job_ids.is_empty()
+    }
+
+    pub fn push(&mut self, job: QueuedJob, first_deferred_at: Instant) -> bool {
+        if self.job_ids.len() >= self.max_jobs || !self.job_ids.insert(job.id) {
+            return false;
+        }
+        let repo = job.repo.clone();
+        let entry = self.buckets.entry(repo.clone()).or_default();
+        if entry.is_empty() {
+            self.active_repos.push_back(repo.clone());
+            self.deficits.entry(repo).or_insert(0);
+        }
+        entry.push_back(DeferredJob {
+            job,
+            first_deferred_at,
+        });
+        true
+    }
+
+    /// Removes expired deferred jobs (beyond `ttl`) and jobs that are no longer queued
+    /// according to authoritative per-repo poll snapshots.
+    pub fn prune_and_reconcile(
+        &mut self,
+        now: Instant,
+        polled_repo_queued_ids: &HashMap<String, HashSet<u64>>,
+    ) -> usize {
+        let mut dropped = 0usize;
+        let mut kept_repos = VecDeque::with_capacity(self.active_repos.len());
+        while let Some(repo) = self.active_repos.pop_front() {
+            let live_ids = polled_repo_queued_ids.get(&repo);
+            let mut keep_repo = false;
+            if let Some(bucket) = self.buckets.get_mut(&repo) {
+                let mut retained = VecDeque::with_capacity(bucket.len());
+                while let Some(dj) = bucket.pop_front() {
+                    let expired = now.saturating_duration_since(dj.first_deferred_at) > self.ttl;
+                    let reconciled_away = live_ids
+                        .map(|ids| !ids.contains(&dj.job.id))
+                        .unwrap_or(false);
+                    if expired || reconciled_away {
+                        self.job_ids.remove(&dj.job.id);
+                        dropped += 1;
+                    } else {
+                        retained.push_back(dj);
+                    }
+                }
+                if retained.is_empty() {
+                    self.buckets.remove(&repo);
+                    self.deficits.remove(&repo);
+                } else {
+                    *bucket = retained;
+                    keep_repo = true;
+                }
+            }
+            if keep_repo {
+                kept_repos.push_back(repo);
+            }
+        }
+        self.active_repos = kept_repos;
+        dropped
+    }
+
+    /// Pops the next job in Deficit Round-Robin order (quantum = 1 per repo round).
+    pub fn pop_next(&mut self) -> Option<(QueuedJob, Instant)> {
+        const QUANTUM: u32 = 1;
+        while let Some(repo) = self.active_repos.pop_front() {
+            let deficit = self.deficits.entry(repo.clone()).or_insert(0);
+            *deficit = deficit.saturating_add(QUANTUM);
+            if *deficit == 0 {
+                self.active_repos.push_back(repo);
+                continue;
+            }
+            let popped = self.buckets.get_mut(&repo).and_then(VecDeque::pop_front);
+            let still_has_items = self
+                .buckets
+                .get(&repo)
+                .map(|b| !b.is_empty())
+                .unwrap_or(false);
+            if still_has_items {
+                *deficit = deficit.saturating_sub(1);
+                self.active_repos.push_back(repo);
+            } else {
+                self.buckets.remove(&repo);
+                self.deficits.remove(&repo);
+            }
+            if let Some(dj) = popped {
+                self.job_ids.remove(&dj.job.id);
+                return Some((dj.job, dj.first_deferred_at));
+            }
+        }
+        None
+    }
+
+    /// Drains all queued jobs in fair DRR interleaved order across repositories.
+    pub fn drain_fair(&mut self) -> Vec<(QueuedJob, Instant)> {
+        let mut out = Vec::with_capacity(self.job_ids.len());
+        while let Some(item) = self.pop_next() {
+            out.push(item);
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -231,6 +364,10 @@ pub async fn run_daemon_with_hooks(
 
     let wakeup = Arc::new(Notify::new());
     let fleet_change_notify = Arc::new(Notify::new());
+    let draining = Arc::new(AtomicBool::new(false));
+    let (warmup_trigger_tx, mut warmup_trigger_rx) = mpsc::channel::<String>(32);
+    let running_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let budget = match probe_override {
         Some(probe) => ResourceBudget::with_probe(&cfg.node, wakeup.clone(), probe),
         None => ResourceBudget::from_node(&cfg.node, wakeup.clone()),
@@ -253,7 +390,7 @@ pub async fn run_daemon_with_hooks(
     }
     let (admin_token_required, admin_token) = cfg.dashboard.resolved_admin_token();
 
-    // 2. Start L2 actions/cache HTTP server (with HMAC JWT + SAS URL authentication).
+    // 2. Start L2 actions/cache HTTP server (with HMAC JWT + SAS URL authentication + optional pull-through).
     let cache_listener = TcpListener::bind(&cfg.node.cache_listen_addr).await?;
     let cache_local_addr = cache_listener.local_addr()?;
     let cache_advertise_url = format!(
@@ -267,7 +404,12 @@ pub async fn run_daemon_with_hooks(
         cfg.node.local_actions_cache_max_gb,
         cache_advertise_url.clone(),
         cache_secret,
-    )?;
+    )?
+    .with_pull_through(
+        cfg.node.cache_pull_through,
+        cfg.fleet.hub_url.clone(),
+        fleet_token.clone(),
+    );
     cache_state.spawn_background_gc(shutdown_tx.subscribe());
     let cache_shutdown_rx = shutdown_tx.subscribe();
     let cache_router = cache_router(cache_state.clone());
@@ -304,8 +446,7 @@ pub async fn run_daemon_with_hooks(
             let reg_cb = fleet_registry.clone();
             let tok_cb = fleet_token.clone();
             wh_state = wh_state.with_on_queued(Arc::new(move |job| {
-                let targets = reg_cb.enqueue_wakeup_for_matching_workers(job.clone());
-                spawn_hub_wakeup_push(targets, job, tok_cb.clone());
+                let _ = reg_cb.dispatch_webhook_wakeup(job, tok_cb.clone());
             }));
         }
         let wh_shutdown_rx = shutdown_tx.subscribe();
@@ -336,6 +477,11 @@ pub async fn run_daemon_with_hooks(
         paths: paths.clone(),
         cache_listen_addr: cache_local_addr.to_string(),
         webhook_listen_addr: bound_webhook_addr.clone(),
+        draining: draining.clone(),
+        warmup_trigger_tx: warmup_trigger_tx.clone(),
+        running_cancels: running_cancels.clone(),
+        scheduler_wakeup: wakeup.clone(),
+        fleet_change_notify: fleet_change_notify.clone(),
     };
     let ctrl_shutdown_rx = shutdown_tx.subscribe();
     tokio::spawn(async move {
@@ -348,7 +494,7 @@ pub async fn run_daemon_with_hooks(
     });
 
     // 5. Start optional Web Dashboard & Fleet Hub/Worker HTTP server.
-    let local_source = LocalNodeSource {
+    let mut local_source = LocalNodeSource {
         node_name: cfg.node.name.clone(),
         role: cfg.fleet.role,
         started_at,
@@ -362,10 +508,11 @@ pub async fn run_daemon_with_hooks(
         paths: paths.clone(),
         high_prio_queue: high_prio_queue.clone(),
         scheduler_wakeup: wakeup.clone(),
+        draining: draining.clone(),
+        warmup_trigger_tx: warmup_trigger_tx.clone(),
+        running_cancels: running_cancels.clone(),
+        fleet_change_notify: fleet_change_notify.clone(),
     };
-    if let Some(payload) = local_source.snapshot() {
-        fleet_registry.set_local_node(payload);
-    }
 
     let dashboard_listen = opts
         .dashboard_listen
@@ -389,13 +536,12 @@ pub async fn run_daemon_with_hooks(
         let dash_listener = TcpListener::bind(&listen_addr).await?;
         let dash_local = dash_listener.local_addr()?;
         bound_dashboard_addr = Some(dash_local.to_string());
-        let mut src_with_adv = local_source.clone();
-        if src_with_adv.advertise_url.is_none() {
-            src_with_adv.advertise_url = Some(format!("http://{dash_local}"));
+        if local_source.advertise_url.is_none() {
+            local_source.advertise_url = Some(format!("http://{dash_local}"));
         }
         let dash_state = DashboardState::new(
             fleet_registry.clone(),
-            LocalSource::InProcess(Box::new(src_with_adv)),
+            LocalSource::InProcess(Box::new(local_source.clone())),
             fleet_token.clone(),
             admin_token_required,
             admin_token,
@@ -413,18 +559,86 @@ pub async fn run_daemon_with_hooks(
         );
     }
 
+    if let Some(payload) = local_source.snapshot() {
+        fleet_registry.set_local_node(payload);
+    }
+
+    // 5b. Manual pool warmup listener (triggered via CLI / Control API / Dashboard API).
+    {
+        let oskit_wm = oskit.clone();
+        let pools_wm = pools_arc.clone();
+        let ws_wm = warmup_states.clone();
+        let local_src_wm = local_source.clone();
+        let fleet_reg_wm = fleet_registry.clone();
+        let hb_change_wm = fleet_change_notify.clone();
+        let mut stop_wm = shutdown_tx.subscribe();
+        let dry_run = opts.dry_run;
+        tokio::spawn(async move {
+            loop {
+                let pool_name = tokio::select! {
+                    res = stop_wm.changed() => {
+                        if res.is_err() || *stop_wm.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    maybe_pool = warmup_trigger_rx.recv() => {
+                        match maybe_pool {
+                            Some(name) => name,
+                            None => break,
+                        }
+                    }
+                };
+                let Some(pool) = pools_wm
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(&pool_name))
+                    .cloned()
+                else {
+                    continue;
+                };
+                if dry_run {
+                    ws_wm.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                        pool.name.clone(),
+                        PoolWarmupState {
+                            ready: true,
+                            last_error: None,
+                        },
+                    );
+                } else {
+                    match oskit_wm.warmup_pool_now(&pool).await {
+                        Ok(ws) => {
+                            ws_wm
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(pool.name.clone(), ws);
+                        }
+                        Err(err) => {
+                            ws_wm.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                                pool.name.clone(),
+                                PoolWarmupState {
+                                    ready: false,
+                                    last_error: Some(err.to_string()),
+                                },
+                            );
+                        }
+                    }
+                }
+                if let Some(snap) = local_src_wm.snapshot() {
+                    fleet_reg_wm.set_local_node(snap);
+                }
+                hb_change_wm.notify_one();
+            }
+        });
+    }
+
     // 6. Start Fleet Worker heartbeat loop if configured as worker.
     if cfg.fleet.role == FleetRole::Worker {
         if let Some(hub_url) = cfg.fleet.hub_url.clone().filter(|s| !s.trim().is_empty()) {
-            let mut worker_src = local_source.clone();
-            if worker_src.advertise_url.is_none() {
-                if let Some(ref dash_addr) = bound_dashboard_addr {
-                    worker_src.advertise_url = Some(format!("http://{dash_addr}"));
-                }
-            }
+            let worker_src = local_source.clone();
             let hb_queue = high_prio_queue.clone();
             let hb_wakeup = wakeup.clone();
             let hb_change = fleet_change_notify.clone();
+            let hb_cache = cache_state.clone();
             let hb_shutdown_rx = shutdown_tx.subscribe();
             let hb_token = fleet_token.clone();
             let hb_interval = cfg.fleet.heartbeat_interval_secs;
@@ -436,6 +650,7 @@ pub async fn run_daemon_with_hooks(
                 hb_queue,
                 hb_wakeup,
                 hb_change,
+                Some(hb_cache),
                 hb_shutdown_rx,
             ));
         }
@@ -467,7 +682,7 @@ pub async fn run_daemon_with_hooks(
     let mut last_discover: Option<Instant> = None;
     let mut last_poll: Option<Instant> = None;
     let mut last_token_refresh = Instant::now();
-    let mut deferred_jobs: VecDeque<DeferredJob> = VecDeque::new();
+    let mut deferred_jobs = DrrDeferredQueue::new(MAX_DEFERRED_JOBS, DEFERRED_JOB_TTL);
     let mut tasks: JoinSet<u64> = JoinSet::new();
     let mut active_task_jobs: HashMap<TaskId, u64> = HashMap::new();
 
@@ -476,7 +691,13 @@ pub async fn run_daemon_with_hooks(
             break;
         }
         while let Some(res) = tasks.try_join_next() {
-            handle_finished_task(res, &mut active_task_jobs, &db, &cfg.node.name);
+            handle_finished_task(
+                res,
+                &mut active_task_jobs,
+                &running_cancels,
+                &db,
+                &cfg.node.name,
+            );
         }
 
         if last_token_refresh.elapsed() > Duration::from_secs(1800) {
@@ -485,6 +706,23 @@ pub async fn run_daemon_with_hooks(
             } else {
                 last_token_refresh = Instant::now();
             }
+        }
+
+        // In maintenance drain mode: do NOT poll or claim new jobs; gracefully wait for running VMs.
+        if draining.load(Ordering::Acquire) {
+            if opts.once {
+                break;
+            }
+            tokio::select! {
+                res = main_shutdown_rx.changed() => {
+                    if res.is_err() || *main_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = wakeup.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            continue;
         }
 
         // Drain high-priority webhook events first.
@@ -497,22 +735,6 @@ pub async fn run_daemon_with_hooks(
         {
             if seen_ids.insert(job.id) {
                 candidate_jobs.push(job);
-            }
-        }
-
-        // Prune expired deferred jobs before merging with fresh polls.
-        let now_inst = Instant::now();
-        let mut pending_deferred: Vec<DeferredJob> = Vec::new();
-        while let Some(dj) = deferred_jobs.pop_front() {
-            if now_inst.saturating_duration_since(dj.first_deferred_at) <= DEFERRED_JOB_TTL {
-                pending_deferred.push(dj);
-            } else {
-                tracing::debug!(
-                    "[runnerkit:{}] dropping expired deferred job #{} (TTL {:?})",
-                    cfg.node.name,
-                    dj.job.id,
-                    DEFERRED_JOB_TTL
-                );
             }
         }
 
@@ -574,33 +796,41 @@ pub async fn run_daemon_with_hooks(
             last_poll = Some(Instant::now());
         }
 
-        // Reconcile deferred jobs against fresh authoritative per-repo poll results:
-        // if a repo was successfully polled and a deferred job is no longer queued, drop it.
-        let mut deferred_origin: HashMap<u64, Instant> = HashMap::new();
-        for dj in pending_deferred {
-            if let Some(live_ids) = polled_repo_queued_ids.get(&dj.job.repo) {
-                if !live_ids.contains(&dj.job.id) {
-                    tracing::debug!(
-                        "[runnerkit:{}] reconciling away cancelled/completed deferred job #{} ({})",
-                        cfg.node.name,
-                        dj.job.id,
-                        dj.job.repo
-                    );
-                    continue;
-                }
-            }
-            deferred_origin.insert(dj.job.id, dj.first_deferred_at);
-            if seen_ids.insert(dj.job.id) {
-                candidate_jobs.push(dj.job);
-            }
+        // Reconcile & prune DRR deferred jobs against TTL and fresh authoritative per-repo poll results.
+        let now_inst = Instant::now();
+        let dropped = deferred_jobs.prune_and_reconcile(now_inst, &polled_repo_queued_ids);
+        if dropped > 0 {
+            tracing::debug!(
+                "[runnerkit:{}] pruned/reconciled {dropped} deferred job(s)",
+                cfg.node.name
+            );
         }
-        for job in polled_jobs {
+
+        let mut deferred_origin: HashMap<u64, Instant> = HashMap::new();
+        for (job, origin) in deferred_jobs.drain_fair() {
+            deferred_origin.insert(job.id, origin);
             if seen_ids.insert(job.id) {
                 candidate_jobs.push(job);
             }
         }
 
+        // Interleave newly polled multi-repo jobs fairly via DRR so a single busy repo cannot starve others.
+        if !polled_jobs.is_empty() {
+            let mut poll_drr = DrrDeferredQueue::new(usize::MAX, DEFERRED_JOB_TTL);
+            for job in polled_jobs {
+                poll_drr.push(job, now_inst);
+            }
+            for (job, _) in poll_drr.drain_fair() {
+                if seen_ids.insert(job.id) {
+                    candidate_jobs.push(job);
+                }
+            }
+        }
+
         for job in candidate_jobs {
+            if draining.load(Ordering::Acquire) {
+                break;
+            }
             let matched = matching_pools(&job.labels, &pools_arc);
             if matched.is_empty() {
                 continue;
@@ -662,16 +892,11 @@ pub async fn run_daemon_with_hooks(
             }
 
             if slot_full_only && acquired_lease.is_none() {
-                if deferred_jobs.len() < MAX_DEFERRED_JOBS {
-                    let first_deferred_at = deferred_origin
-                        .get(&job.id)
-                        .copied()
-                        .unwrap_or_else(Instant::now);
-                    deferred_jobs.push_back(DeferredJob {
-                        job,
-                        first_deferred_at,
-                    });
-                }
+                let first_deferred_at = deferred_origin
+                    .get(&job.id)
+                    .copied()
+                    .unwrap_or_else(Instant::now);
+                deferred_jobs.push(job, first_deferred_at);
                 continue;
             }
 
@@ -727,6 +952,12 @@ pub async fn run_daemon_with_hooks(
                 runner_name
             );
 
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            running_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(job.id, cancel_tx);
+
             let oskit_c = oskit.clone();
             let db_c = db.clone();
             let pool_c = pool.clone();
@@ -735,6 +966,7 @@ pub async fn run_daemon_with_hooks(
             let local_src_c = local_source.clone();
             let fleet_reg_c = fleet_registry.clone();
             let hb_change_c = fleet_change_notify.clone();
+            let cancels_c = running_cancels.clone();
             let spawned_job_id = job.id;
 
             let abort_handle = tasks.spawn(async move {
@@ -746,12 +978,13 @@ pub async fn run_daemon_with_hooks(
                 let hb_change_started = hb_change_c.clone();
                 let jid = job.id;
                 let res = oskit_c
-                    .run_job(
+                    .run_job_cancellable(
                         &pool_c,
                         &job,
                         &runner_name,
                         &jit,
                         &cache_url,
+                        Some(cancel_rx),
                         |cid, vm_boot_ms, log_path| {
                             let _ = db_started.mark_vm_started(
                                 jid,
@@ -768,7 +1001,27 @@ pub async fn run_daemon_with_hooks(
                     )
                     .await;
 
+                cancels_c
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&job.id);
+
                 match res {
+                    Ok(run_res) if run_res.cancelled => {
+                        let _ = db_c.mark_finished(
+                            job.id,
+                            None,
+                            run_res.duration_ms,
+                            Some("cancelled by operator".to_string()),
+                            now_ms(),
+                        );
+                        tracing::info!(
+                            "[runnerkit:{node_name}] job #{} cancelled by operator (pool={}, total={}ms)",
+                            job.id,
+                            pool_c.name,
+                            run_res.duration_ms
+                        );
+                    }
                     Ok(run_res) => {
                         let err_msg = if run_res.exit_code == 0 {
                             None
@@ -847,7 +1100,13 @@ pub async fn run_daemon_with_hooks(
         cfg.node.name
     );
     while let Some(res) = tasks.join_next().await {
-        handle_finished_task(res, &mut active_task_jobs, &db, &cfg.node.name);
+        handle_finished_task(
+            res,
+            &mut active_task_jobs,
+            &running_cancels,
+            &db,
+            &cfg.node.name,
+        );
     }
     tracing::info!("[runnerkit:{}] stopped", cfg.node.name);
     Ok(())
@@ -856,16 +1115,25 @@ pub async fn run_daemon_with_hooks(
 fn handle_finished_task(
     res: std::result::Result<u64, tokio::task::JoinError>,
     active_task_jobs: &mut HashMap<TaskId, u64>,
+    running_cancels: &Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
     db: &StateDb,
     node_name: &str,
 ) {
     match res {
         Ok(job_id) => {
             active_task_jobs.retain(|_, v| *v != job_id);
+            running_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&job_id);
         }
         Err(join_err) => {
             let task_id = join_err.id();
             if let Some(job_id) = active_task_jobs.remove(&task_id) {
+                running_cancels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&job_id);
                 tracing::error!(
                     "[runnerkit:{node_name}] runner task for job #{job_id} aborted/panicked: {join_err}"
                 );
@@ -967,13 +1235,21 @@ mod tests {
 
         let mut tasks: JoinSet<u64> = JoinSet::new();
         let mut active_task_jobs: HashMap<TaskId, u64> = HashMap::new();
+        let running_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let handle = tasks.spawn(async move {
             panic!("simulated runner task panic");
         });
         active_task_jobs.insert(handle.id(), job.id);
 
         let res = tasks.join_next().await.unwrap();
-        handle_finished_task(res, &mut active_task_jobs, &db, "test-node");
+        handle_finished_task(
+            res,
+            &mut active_task_jobs,
+            &running_cancels,
+            &db,
+            "test-node",
+        );
 
         let rec = db.get_job(job.id).unwrap().unwrap();
         assert_eq!(rec.state, JobState::Failed);
@@ -1013,5 +1289,106 @@ mod tests {
             ClaimDecision::Claimed(_)
         ));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn drr_deferred_queue_fairly_interleaves_repos_and_enforces_ttl_cap_reconcile() {
+        let mut q = DrrDeferredQueue::new(256, Duration::from_secs(600));
+        let now = Instant::now();
+
+        // Flood 20 jobs from Repo A, then 3 jobs from Repo B.
+        for i in 1..=20u64 {
+            assert!(q.push(
+                QueuedJob {
+                    id: i,
+                    run_id: 1,
+                    repo: "org/repo-a".into(),
+                    name: format!("a-{i}"),
+                    labels: vec!["self-hosted".into(), "linux".into()],
+                    html_url: String::new(),
+                },
+                now,
+            ));
+        }
+        for i in 101..=103u64 {
+            assert!(q.push(
+                QueuedJob {
+                    id: i,
+                    run_id: 2,
+                    repo: "org/repo-b".into(),
+                    name: format!("b-{i}"),
+                    labels: vec!["self-hosted".into(), "linux".into()],
+                    html_url: String::new(),
+                },
+                now,
+            ));
+        }
+        assert_eq!(q.len(), 23);
+
+        let drained: Vec<(String, u64)> = q
+            .drain_fair()
+            .into_iter()
+            .map(|(j, _)| (j.repo, j.id))
+            .collect();
+        assert_eq!(drained.len(), 23);
+        // First 6 dequeues MUST strictly interleave Repo A and Repo B so Repo B is never starved.
+        assert_eq!(
+            &drained[..6],
+            &[
+                ("org/repo-a".to_string(), 1),
+                ("org/repo-b".to_string(), 101),
+                ("org/repo-a".to_string(), 2),
+                ("org/repo-b".to_string(), 102),
+                ("org/repo-a".to_string(), 3),
+                ("org/repo-b".to_string(), 103),
+            ]
+        );
+        // Remaining 17 jobs are Repo A #4..=#20 in FIFO order.
+        let rest_ids: Vec<u64> = drained[6..].iter().map(|(_, id)| *id).collect();
+        assert_eq!(rest_ids, (4..=20).collect::<Vec<u64>>());
+
+        // Verify TTL expiry, poll reconciliation, and max capacity (256).
+        let mut bounded = DrrDeferredQueue::new(3, Duration::from_secs(60));
+        let expired_ts = now - Duration::from_secs(120);
+        for (id, repo, ts) in [
+            (1, "org/r1", expired_ts),
+            (2, "org/r1", now),
+            (3, "org/r2", now),
+        ] {
+            assert!(bounded.push(
+                QueuedJob {
+                    id,
+                    run_id: 1,
+                    repo: repo.into(),
+                    name: format!("j-{id}"),
+                    labels: vec!["self-hosted".into()],
+                    html_url: String::new(),
+                },
+                ts,
+            ));
+        }
+        // 4th job rejected due to cap = 3.
+        assert!(!bounded.push(
+            QueuedJob {
+                id: 4,
+                run_id: 1,
+                repo: "org/r2".into(),
+                name: "j-4".into(),
+                labels: vec!["self-hosted".into()],
+                html_url: String::new(),
+            },
+            now,
+        ));
+        // Poll shows org/r2 has no queued jobs -> job 3 reconciled away; job 1 expired by TTL.
+        let mut polled = HashMap::new();
+        polled.insert("org/r2".to_string(), HashSet::new());
+        let dropped = bounded.prune_and_reconcile(now, &polled);
+        assert_eq!(dropped, 2);
+        let remaining: Vec<u64> = bounded
+            .drain_fair()
+            .into_iter()
+            .map(|(j, _)| j.id)
+            .collect();
+        assert_eq!(remaining, vec![2]);
     }
 }

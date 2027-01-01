@@ -405,6 +405,7 @@ mod tests {
             cache_listen_addr: "127.0.0.1:0".into(),
             cache_advertise_host: "host.oskit.internal".into(),
             cache_auth_token_env: None,
+            cache_pull_through: true,
             control_addr: None,
         };
         let avail = Arc::new(Mutex::new(6000u64));

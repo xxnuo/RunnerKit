@@ -381,6 +381,7 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
             cache_listen_addr: "127.0.0.1:0".to_string(),
             cache_advertise_host: "host.oskit.internal".to_string(),
             cache_auth_token_env: None,
+            cache_pull_through: true,
             control_addr: None,
         },
         github: GitHubConfig {

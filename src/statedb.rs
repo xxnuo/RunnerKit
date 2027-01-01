@@ -16,6 +16,8 @@ const META_CACHE_HITS: &str = "cache_hits";
 const META_CACHE_MISSES: &str = "cache_misses";
 const META_BYTES_SERVED: &str = "bytes_served";
 const META_BYTES_STORED: &str = "bytes_stored";
+const META_UPSTREAM_HITS: &str = "upstream_hits";
+const META_UPSTREAM_BYTES_FETCHED: &str = "upstream_bytes_fetched";
 
 pub const MAX_TRANSIENT_RETRIES: u32 = 3;
 pub const DEFAULT_MAX_RETAINED_JOBS: usize = 2000;
@@ -110,6 +112,10 @@ pub struct CacheMetrics {
     pub misses: u64,
     pub bytes_served: u64,
     pub bytes_stored: u64,
+    #[serde(default)]
+    pub upstream_hits: u64,
+    #[serde(default)]
+    pub upstream_bytes_fetched: u64,
 }
 
 #[derive(Clone)]
@@ -573,8 +579,21 @@ impl StateDb {
         version: &str,
         ts_ms: i64,
     ) -> Result<Option<CacheEntryRecord>> {
+        self.lookup_cache_entry_with_metrics(keys, version, ts_ms, true, true)
+    }
+
+    pub fn lookup_cache_entry_with_metrics(
+        &self,
+        keys: &[String],
+        version: &str,
+        ts_ms: i64,
+        record_hit: bool,
+        record_miss: bool,
+    ) -> Result<Option<CacheEntryRecord>> {
         if keys.is_empty() {
-            self.inc_meta(META_CACHE_MISSES, 1)?;
+            if record_miss {
+                self.inc_meta(META_CACHE_MISSES, 1)?;
+            }
             return Ok(None);
         }
         let entries = self.list_cache_entries()?;
@@ -620,16 +639,45 @@ impl StateDb {
                 let mut table = wtx.open_table(TABLE_CACHE_ENTRIES)?;
                 let json = serde_json::to_string(&updated)?;
                 table.insert(updated.entry_id.as_str(), json.as_str())?;
-                let mut meta = wtx.open_table(TABLE_CACHE_META)?;
-                let hits = meta.get(META_CACHE_HITS)?.map(|g| g.value()).unwrap_or(0);
-                meta.insert(META_CACHE_HITS, hits.saturating_add(1))?;
+                if record_hit {
+                    let mut meta = wtx.open_table(TABLE_CACHE_META)?;
+                    let hits = meta.get(META_CACHE_HITS)?.map(|g| g.value()).unwrap_or(0);
+                    meta.insert(META_CACHE_HITS, hits.saturating_add(1))?;
+                }
             }
             wtx.commit()?;
             Ok(Some(updated))
         } else {
-            self.inc_meta(META_CACHE_MISSES, 1)?;
+            if record_miss {
+                self.inc_meta(META_CACHE_MISSES, 1)?;
+            }
             Ok(None)
         }
+    }
+
+    pub fn record_cache_miss(&self) -> Result<()> {
+        self.inc_meta(META_CACHE_MISSES, 1)
+    }
+
+    pub fn record_upstream_fetch(&self, bytes: u64) -> Result<()> {
+        let wtx = self.db.begin_write()?;
+        {
+            let mut meta = wtx.open_table(TABLE_CACHE_META)?;
+            let hits = meta.get(META_CACHE_HITS)?.map(|g| g.value()).unwrap_or(0);
+            meta.insert(META_CACHE_HITS, hits.saturating_add(1))?;
+            let uhits = meta
+                .get(META_UPSTREAM_HITS)?
+                .map(|g| g.value())
+                .unwrap_or(0);
+            meta.insert(META_UPSTREAM_HITS, uhits.saturating_add(1))?;
+            let ubytes = meta
+                .get(META_UPSTREAM_BYTES_FETCHED)?
+                .map(|g| g.value())
+                .unwrap_or(0);
+            meta.insert(META_UPSTREAM_BYTES_FETCHED, ubytes.saturating_add(bytes))?;
+        }
+        wtx.commit()?;
+        Ok(())
     }
 
     pub fn get_cache_entry_by_id_or_cache_id(&self, id: &str) -> Result<Option<CacheEntryRecord>> {
@@ -692,6 +740,14 @@ impl StateDb {
         let misses = meta.get(META_CACHE_MISSES)?.map(|g| g.value()).unwrap_or(0);
         let bytes_served = meta.get(META_BYTES_SERVED)?.map(|g| g.value()).unwrap_or(0);
         let bytes_stored = meta.get(META_BYTES_STORED)?.map(|g| g.value()).unwrap_or(0);
+        let upstream_hits = meta
+            .get(META_UPSTREAM_HITS)?
+            .map(|g| g.value())
+            .unwrap_or(0);
+        let upstream_bytes_fetched = meta
+            .get(META_UPSTREAM_BYTES_FETCHED)?
+            .map(|g| g.value())
+            .unwrap_or(0);
         Ok(CacheMetrics {
             entry_count: entries.len(),
             total_bytes,
@@ -699,6 +755,8 @@ impl StateDb {
             misses,
             bytes_served,
             bytes_stored,
+            upstream_hits,
+            upstream_bytes_fetched,
         })
     }
 }

@@ -220,11 +220,21 @@ pub struct NodeHeartbeatPayload {
     pub recent_jobs: Vec<JobRecord>,
     pub cache: CacheStatus,
     #[serde(default)]
+    pub draining: bool,
+    #[serde(default)]
     pub sent_at_ms: i64,
 }
 
 fn default_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CachePeerInfo {
+    pub node_name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub platforms: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +244,8 @@ pub struct HeartbeatResponse {
     pub server_time_ms: i64,
     #[serde(default)]
     pub wakeups: Vec<QueuedJob>,
+    #[serde(default)]
+    pub cache_peers: Vec<CachePeerInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -362,6 +374,10 @@ pub struct NodeCacheSummary {
     pub hit_rate: f64,
     pub bytes_served: u64,
     pub bytes_stored: u64,
+    #[serde(default)]
+    pub upstream_hits: u64,
+    #[serde(default)]
+    pub upstream_bytes_fetched: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,6 +390,10 @@ pub struct ClusterCacheSummary {
     pub hit_rate: f64,
     pub bytes_served: u64,
     pub bytes_stored: u64,
+    #[serde(default)]
+    pub upstream_hits: u64,
+    #[serde(default)]
+    pub upstream_bytes_fetched: u64,
     pub nodes: Vec<NodeCacheSummary>,
 }
 
@@ -398,6 +418,76 @@ struct StoredNode {
 struct RegistryInner {
     nodes: HashMap<String, StoredNode>,
     pending_wakeups: HashMap<String, VecDeque<QueuedJob>>,
+    /// Maps `(repo_lower, platform_key)` -> `(node_name, last_success_ms)` for affinity routing.
+    repo_affinity: HashMap<(String, String), (String, i64)>,
+}
+
+/// Derives a normalized `(os/arch)` affinity platform key from runner/job labels.
+pub fn infer_affinity_platform(labels: &[String]) -> String {
+    let has = |targets: &[&str]| {
+        labels.iter().any(|l| {
+            let s = l.trim().to_ascii_lowercase();
+            targets.iter().any(|t| s == *t)
+        })
+    };
+    let os = if has(&["windows", "win32", "win64"]) {
+        "windows"
+    } else if has(&["macos", "darwin", "osx"]) {
+        "darwin"
+    } else {
+        "linux"
+    };
+    let arch = if has(&["arm64", "aarch64"]) {
+        "arm64"
+    } else if has(&["x64", "amd64", "x86_64"]) {
+        "amd64"
+    } else {
+        "any"
+    };
+    format!("{os}/{arch}")
+}
+
+fn node_platforms(payload: &NodeHeartbeatPayload) -> Vec<String> {
+    let mut plats = Vec::new();
+    let mut push_unique = |p: String| {
+        let low = p.trim().to_ascii_lowercase();
+        if !low.is_empty() && !plats.contains(&low) {
+            plats.push(low);
+        }
+    };
+    if payload.pools.is_empty() {
+        push_unique(format!("{}/{}", payload.host_os, payload.host_arch));
+    } else {
+        for pool in &payload.pools {
+            if !pool.oci_platform.trim().is_empty() {
+                push_unique(pool.oci_platform.clone());
+            } else {
+                let os = if pool.platform.eq_ignore_ascii_case("macos") {
+                    "darwin"
+                } else {
+                    pool.platform.as_str()
+                };
+                push_unique(format!("{os}/{}", payload.host_arch));
+            }
+        }
+    }
+    plats
+}
+
+fn node_has_free_matching_slot(payload: &NodeHeartbeatPayload, labels: &[String]) -> bool {
+    if payload.draining {
+        return false;
+    }
+    payload.pools.iter().any(|p| {
+        job_matches_runner(labels, &p.labels)
+            && p.active_slots < p.max_concurrency
+            && payload.budget.allocated_vcpus.saturating_add(p.cpus) <= payload.budget.max_vcpus
+            && payload
+                .budget
+                .allocated_memory_mib
+                .saturating_add(p.memory_mib)
+                <= payload.budget.max_memory_mib
+    })
 }
 
 #[derive(Clone)]
@@ -420,6 +510,7 @@ impl FleetRegistry {
             inner: Arc::new(Mutex::new(RegistryInner {
                 nodes: HashMap::new(),
                 pending_wakeups: HashMap::new(),
+                repo_affinity: HashMap::new(),
             })),
             events_tx,
         }
@@ -489,6 +580,35 @@ impl FleetRegistry {
         }
         let key = payload.node_name.clone();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Refresh `(repo, platform) -> (node_name, last_success_ms)` affinity table from completed jobs.
+        for rec in &payload.recent_jobs {
+            if rec.state == JobState::Completed && rec.exit_code == Some(0) && !rec.repo.is_empty()
+            {
+                let plat_key = if !rec.labels.is_empty() {
+                    infer_affinity_platform(&rec.labels)
+                } else if let Some(pool) = payload.pools.iter().find(|p| p.name == rec.pool) {
+                    infer_affinity_platform(&pool.labels)
+                } else {
+                    format!(
+                        "{}/{}",
+                        payload.host_os.to_ascii_lowercase(),
+                        payload.host_arch.to_ascii_lowercase()
+                    )
+                };
+                let finished_ts = rec.finished_at_ms.unwrap_or(rec.discovered_at_ms);
+                let aff_key = (rec.repo.to_ascii_lowercase(), plat_key);
+                let replace = guard
+                    .repo_affinity
+                    .get(&aff_key)
+                    .map(|(_, prev_ts)| finished_ts >= *prev_ts)
+                    .unwrap_or(true);
+                if replace {
+                    guard
+                        .repo_affinity
+                        .insert(aff_key, (payload.node_name.clone(), finished_ts));
+                }
+            }
+        }
         guard.nodes.insert(
             key,
             StoredNode {
@@ -498,6 +618,69 @@ impl FleetRegistry {
             },
         );
         Self::evict_stale_offline_locked(&mut guard, ts_ms, OFFLINE_NODE_EVICT_MS);
+    }
+
+    pub fn repo_affinity(&self, repo: &str, platform: &str) -> Option<(String, i64)> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .repo_affinity
+            .get(&(repo.to_ascii_lowercase(), platform.to_ascii_lowercase()))
+            .cloned()
+    }
+
+    /// Returns online cache pull-through peers for `requester_node` (excluding itself):
+    /// Hub node first (when it has a valid `advertise_url`), followed by online sibling nodes
+    /// sharing at least one OCI platform with the requester.
+    pub fn cache_peers_for(&self, requester_node: &str, ts_ms: i64) -> Vec<CachePeerInfo> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let requester_plats: Vec<String> = guard
+            .nodes
+            .values()
+            .find(|n| n.payload.node_name.eq_ignore_ascii_case(requester_node))
+            .map(|n| node_platforms(&n.payload))
+            .unwrap_or_default();
+
+        let mut hub_peers = Vec::new();
+        let mut sibling_peers = Vec::new();
+
+        for node in guard.nodes.values() {
+            if node.payload.node_name.eq_ignore_ascii_case(requester_node) {
+                continue;
+            }
+            if self.compute_health(node, ts_ms) != NodeHealth::Online {
+                continue;
+            }
+            let Some(clean_url) = node
+                .payload
+                .advertise_url
+                .as_deref()
+                .and_then(|u| validate_advertise_url(u).ok())
+            else {
+                continue;
+            };
+            let plats = node_platforms(&node.payload);
+            let is_hub = node.is_local || node.payload.role == FleetRole::Hub;
+            let shares_platform =
+                !requester_plats.is_empty() && plats.iter().any(|p| requester_plats.contains(p));
+            if is_hub {
+                hub_peers.push(CachePeerInfo {
+                    node_name: node.payload.node_name.clone(),
+                    base_url: clean_url,
+                    platforms: plats,
+                });
+            } else if shares_platform {
+                sibling_peers.push(CachePeerInfo {
+                    node_name: node.payload.node_name.clone(),
+                    base_url: clean_url,
+                    platforms: plats,
+                });
+            }
+        }
+
+        hub_peers.sort_by(|a, b| a.node_name.cmp(&b.node_name));
+        sibling_peers.sort_by(|a, b| a.node_name.cmp(&b.node_name));
+        hub_peers.extend(sibling_peers);
+        hub_peers
     }
 
     pub fn prune_offline_nodes(&self, ts_ms: i64, max_offline_ms: i64) -> usize {
@@ -519,8 +702,23 @@ impl FleetRegistry {
         for name in &to_remove {
             guard.nodes.remove(name);
             guard.pending_wakeups.remove(name);
+            guard.repo_affinity.retain(|_, (n, _)| n != name);
         }
         to_remove.len()
+    }
+
+    pub fn enqueue_webhook_wakeup(&self, job: QueuedJob) -> Vec<(String, String)> {
+        self.enqueue_wakeup_for_matching_workers_at(job, now_ms())
+    }
+
+    pub fn dispatch_webhook_wakeup(
+        &self,
+        job: QueuedJob,
+        fleet_token: Option<String>,
+    ) -> Vec<(String, String)> {
+        let targets = self.enqueue_wakeup_for_matching_workers_at(job.clone(), now_ms());
+        spawn_hub_wakeup_push(targets.clone(), job, fleet_token);
+        targets
     }
 
     pub fn enqueue_wakeup_for_matching_workers(&self, job: QueuedJob) -> Vec<(String, String)> {
@@ -534,21 +732,37 @@ impl FleetRegistry {
     ) -> Vec<(String, String)> {
         let mut push_targets = Vec::new();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let matched_nodes: Vec<(String, Option<String>)> = guard
+        let eligible_nodes: Vec<(String, Option<String>)> = guard
             .nodes
             .values()
             .filter(|n| !n.is_local)
             .filter(|n| self.compute_health(n, ts_ms) != NodeHealth::Offline)
-            .filter(|n| {
-                n.payload
-                    .pools
-                    .iter()
-                    .any(|p| job_matches_runner(&job.labels, &p.labels))
-            })
+            .filter(|n| node_has_free_matching_slot(&n.payload, &job.labels))
             .map(|n| (n.payload.node_name.clone(), n.payload.advertise_url.clone()))
             .collect();
 
-        for (node_name, adv_url) in matched_nodes {
+        // Affinity lookup: prefer the node that most recently succeeded for `(repo, platform)`
+        // when it is healthy, not draining, and has an available slot.
+        let plat_key = infer_affinity_platform(&job.labels);
+        let preferred_name = guard
+            .repo_affinity
+            .get(&(job.repo.to_ascii_lowercase(), plat_key))
+            .map(|(n, _)| n.clone());
+
+        let selected_nodes: Vec<(String, Option<String>)> = if let Some(pref) = preferred_name {
+            if let Some(hit) = eligible_nodes
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&pref))
+            {
+                vec![hit.clone()]
+            } else {
+                eligible_nodes
+            }
+        } else {
+            eligible_nodes
+        };
+
+        for (node_name, adv_url) in selected_nodes {
             let queue = guard.pending_wakeups.entry(node_name.clone()).or_default();
             if queue.len() >= 128 {
                 queue.pop_front();
@@ -813,6 +1027,8 @@ fn build_cache_summary(nodes: &[FleetNodeSnapshot]) -> ClusterCacheSummary {
     let mut misses = 0u64;
     let mut bytes_served = 0u64;
     let mut bytes_stored = 0u64;
+    let mut upstream_hits = 0u64;
+    let mut upstream_bytes_fetched = 0u64;
     let mut per_node = Vec::with_capacity(nodes.len());
 
     for n in nodes {
@@ -824,6 +1040,8 @@ fn build_cache_summary(nodes: &[FleetNodeSnapshot]) -> ClusterCacheSummary {
         misses = misses.saturating_add(c.misses);
         bytes_served = bytes_served.saturating_add(c.bytes_served);
         bytes_stored = bytes_stored.saturating_add(c.bytes_stored);
+        upstream_hits = upstream_hits.saturating_add(c.upstream_hits);
+        upstream_bytes_fetched = upstream_bytes_fetched.saturating_add(c.upstream_bytes_fetched);
         per_node.push(NodeCacheSummary {
             node_name: n.payload.node_name.clone(),
             health: n.health,
@@ -836,6 +1054,8 @@ fn build_cache_summary(nodes: &[FleetNodeSnapshot]) -> ClusterCacheSummary {
             hit_rate: c.hit_rate,
             bytes_served: c.bytes_served,
             bytes_stored: c.bytes_stored,
+            upstream_hits: c.upstream_hits,
+            upstream_bytes_fetched: c.upstream_bytes_fetched,
         });
     }
 
@@ -855,6 +1075,8 @@ fn build_cache_summary(nodes: &[FleetNodeSnapshot]) -> ClusterCacheSummary {
         hit_rate,
         bytes_served,
         bytes_stored,
+        upstream_hits,
+        upstream_bytes_fetched,
         nodes: per_node,
     }
 }
@@ -936,6 +1158,7 @@ pub async fn run_worker_heartbeat_loop<F>(
     high_prio_queue: Arc<Mutex<VecDeque<QueuedJob>>>,
     scheduler_wakeup: Arc<Notify>,
     change_notify: Arc<Notify>,
+    cache_state: Option<crate::cache_server::CacheServerState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
     F: Fn() -> Option<NodeHeartbeatPayload> + Send + Sync + 'static,
@@ -966,6 +1189,9 @@ pub async fn run_worker_heartbeat_loop<F>(
             match req.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(hb_resp) = resp.json::<HeartbeatResponse>().await {
+                        if let Some(ref cache) = cache_state {
+                            cache.update_cache_peers(hb_resp.cache_peers);
+                        }
                         if !hb_resp.wakeups.is_empty() {
                             let mut q = high_prio_queue.lock().unwrap_or_else(|e| e.into_inner());
                             for job in hb_resp.wakeups {
@@ -1101,7 +1327,10 @@ mod tests {
                 hit_rate: 0.8,
                 bytes_served: 4096,
                 bytes_stored: 2048,
+                upstream_hits: 0,
+                upstream_bytes_fetched: 0,
             },
+            draining: false,
             sent_at_ms: 1000,
         }
     }
@@ -1187,5 +1416,91 @@ mod tests {
                 "expected {bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn hub_affinity_routing_prefers_last_success_node_and_falls_back_on_full_or_draining() {
+        let reg = FleetRegistry::new("hub".into(), FleetRole::Hub, 20);
+
+        let mut worker_a = sample_payload("worker-a", "linux", "amd64", 8, vec![120]);
+        worker_a.advertise_url = Some("http://127.0.0.1:9101".into());
+        worker_a.pools[0].labels = vec!["self-hosted".into(), "linux".into(), "x64".into()];
+        worker_a.pools[0].active_slots = 0;
+        worker_a.pools[0].max_concurrency = 2;
+        worker_a.recent_jobs[0].repo = "org/hot-repo".into();
+        worker_a.recent_jobs[0].labels = vec!["self-hosted".into(), "linux".into(), "x64".into()];
+        worker_a.recent_jobs[0].finished_at_ms = Some(15_000);
+
+        let mut worker_b = sample_payload("worker-b", "linux", "amd64", 8, vec![]);
+        worker_b.advertise_url = Some("http://127.0.0.1:9102".into());
+        worker_b.pools[0].labels = vec!["self-hosted".into(), "linux".into(), "x64".into()];
+        worker_b.pools[0].active_slots = 0;
+        worker_b.pools[0].max_concurrency = 2;
+
+        let mut worker_mac = sample_payload("worker-mac", "darwin", "arm64", 8, vec![]);
+        worker_mac.advertise_url = Some("http://127.0.0.1:9103".into());
+        worker_mac.pools[0].active_slots = 0;
+        worker_mac.pools[0].max_concurrency = 2;
+
+        let mut hub_local = sample_payload("hub", "linux", "amd64", 8, vec![]);
+        hub_local.role = FleetRole::Hub;
+        hub_local.advertise_url = Some("http://127.0.0.1:9100".into());
+
+        reg.upsert_node(hub_local, true, 20_000);
+        reg.upsert_node(worker_a.clone(), false, 20_000);
+        reg.upsert_node(worker_b.clone(), false, 20_000);
+        reg.upsert_node(worker_mac.clone(), false, 20_000);
+
+        // Affinity recorded for (org/hot-repo, linux/amd64) -> worker-a.
+        assert_eq!(
+            reg.repo_affinity("org/hot-repo", "linux/amd64"),
+            Some(("worker-a".to_string(), 15_000))
+        );
+
+        let job = QueuedJob {
+            id: 5001,
+            run_id: 1,
+            repo: "org/hot-repo".into(),
+            name: "build".into(),
+            labels: vec!["self-hosted".into(), "linux".into(), "x64".into()],
+            html_url: String::new(),
+        };
+
+        // 1. Targeted affinity wakeup hits ONLY worker-a.
+        let targets = reg.enqueue_wakeup_for_matching_workers_at(job.clone(), 21_000);
+        assert_eq!(
+            targets,
+            vec![("worker-a".to_string(), "http://127.0.0.1:9101".to_string())]
+        );
+        assert_eq!(reg.drain_wakeups("worker-a").len(), 1);
+        assert!(reg.drain_wakeups("worker-b").is_empty());
+
+        // 2. When worker-a is saturated (active_slots == max_concurrency), falls back to worker-b.
+        let mut full_a = worker_a.clone();
+        full_a.pools[0].active_slots = 2;
+        reg.upsert_node(full_a, false, 21_500);
+        let targets_full = reg.enqueue_wakeup_for_matching_workers_at(job.clone(), 22_000);
+        assert_eq!(
+            targets_full,
+            vec![("worker-b".to_string(), "http://127.0.0.1:9102".to_string())]
+        );
+        let _ = reg.drain_wakeups("worker-b");
+
+        // 3. When worker-a has free slots again but is draining, falls back to worker-b.
+        let mut draining_a = worker_a.clone();
+        draining_a.draining = true;
+        reg.upsert_node(draining_a, false, 22_500);
+        let targets_drain = reg.enqueue_wakeup_for_matching_workers_at(job.clone(), 23_000);
+        assert_eq!(
+            targets_drain,
+            vec![("worker-b".to_string(), "http://127.0.0.1:9102".to_string())]
+        );
+        let _ = reg.drain_wakeups("worker-b");
+
+        // 4. Verify cache_peers_for excludes requester itself, includes Hub first + same-platform online siblings,
+        // and excludes different-platform worker-mac.
+        let peers_for_a = reg.cache_peers_for("worker-a", 23_000);
+        let peer_names: Vec<&str> = peers_for_a.iter().map(|p| p.node_name.as_str()).collect();
+        assert_eq!(peer_names, vec!["hub", "worker-b"]);
     }
 }

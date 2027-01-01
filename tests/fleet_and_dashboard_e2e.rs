@@ -421,6 +421,7 @@ async fn fleet_hub_worker_auth_aggregation_sse_logs_and_cache_prune() {
             cache_listen_addr: "127.0.0.1:0".to_string(),
             cache_advertise_host: "127.0.0.1".to_string(),
             cache_auth_token_env: None,
+            cache_pull_through: true,
             control_addr: None,
         },
         github: GitHubConfig {
@@ -656,7 +657,10 @@ async fn fleet_hub_worker_auth_aggregation_sse_logs_and_cache_prune() {
             hit_rate: 0.9,
             bytes_served: 10240,
             bytes_stored: 4096,
+            upstream_hits: 0,
+            upstream_bytes_fetched: 0,
         },
+        draining: false,
         sent_at_ms: now_ms(),
     };
 

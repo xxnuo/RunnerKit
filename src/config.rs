@@ -258,6 +258,9 @@ pub struct NodeConfig {
     /// When omitted, the daemon generates a fresh per-process random secret automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_auth_token_env: Option<String>,
+    /// When true (default), local L2 actions/cache misses transparently pull-through from Hub and same-platform peers.
+    #[serde(default = "default_true")]
+    pub cache_pull_through: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_addr: Option<String>,
 }
@@ -314,6 +317,7 @@ impl Default for NodeConfig {
             cache_listen_addr: default_cache_listen_addr(),
             cache_advertise_host: default_cache_advertise_host(),
             cache_auth_token_env: None,
+            cache_pull_through: true,
             control_addr: None,
         }
     }

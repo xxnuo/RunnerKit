@@ -14,10 +14,12 @@ use futures_util::stream;
 use oskit_client::{Endpoint, Transport};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::io::AsyncReadExt;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{mpsc, watch, Notify};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -50,6 +52,13 @@ pub struct DaemonStatus {
     pub cache: CacheStatus,
     pub cache_listen_addr: String,
     pub webhook_listen_addr: Option<String>,
+    #[serde(default)]
+    pub draining: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrainRequest {
+    pub draining: bool,
 }
 
 #[derive(Clone)]
@@ -65,6 +74,11 @@ pub struct ControlState {
     pub paths: RuntimePaths,
     pub cache_listen_addr: String,
     pub webhook_listen_addr: Option<String>,
+    pub draining: Arc<AtomicBool>,
+    pub warmup_trigger_tx: mpsc::Sender<String>,
+    pub running_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
+    pub scheduler_wakeup: Arc<Notify>,
+    pub fleet_change_notify: Arc<Notify>,
 }
 
 pub fn control_router(state: ControlState) -> Router {
@@ -74,6 +88,9 @@ pub fn control_router(state: ControlState) -> Router {
         .route("/v1/logs/{job_id}", get(handle_logs))
         .route("/v1/cache/status", get(handle_cache_status))
         .route("/v1/cache/prune", post(handle_cache_prune))
+        .route("/v1/node/drain", post(handle_node_drain))
+        .route("/v1/pools/{name}/warmup", post(handle_pool_warmup))
+        .route("/v1/jobs/{job_id}/cancel", post(handle_job_cancel))
         .with_state(state)
 }
 
@@ -125,6 +142,7 @@ async fn handle_status(State(state): State<ControlState>) -> Response {
             cache,
             cache_listen_addr: state.cache_listen_addr.clone(),
             webhook_listen_addr: state.webhook_listen_addr.clone(),
+            draining: state.draining.load(Ordering::Acquire),
         }),
     )
         .into_response()
@@ -263,6 +281,97 @@ async fn handle_cache_prune(State(state): State<ControlState>, body: Bytes) -> R
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
+}
+
+async fn handle_node_drain(
+    State(state): State<ControlState>,
+    Json(req): Json<DrainRequest>,
+) -> Response {
+    state.draining.store(req.draining, Ordering::Release);
+    if !req.draining {
+        state.scheduler_wakeup.notify_one();
+    }
+    state.fleet_change_notify.notify_one();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "node_name": state.node_name,
+            "draining": req.draining,
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_pool_warmup(
+    State(state): State<ControlState>,
+    Path(name): Path<String>,
+) -> Response {
+    let Some(pool) = state
+        .pools
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(name.trim()))
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("pool {:?} not found", name),
+            })),
+        )
+            .into_response();
+    };
+    let canonical = pool.name.clone();
+    match state.warmup_trigger_tx.try_send(canonical.clone()) {
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "ok": true,
+                "pool": canonical,
+                "queued": true,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("failed to enqueue warmup: {err}"),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_job_cancel(State(state): State<ControlState>, Path(job_id): Path<u64>) -> Response {
+    let tx_opt = {
+        state
+            .running_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&job_id)
+            .cloned()
+    };
+    let Some(tx) = tx_opt else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("job #{job_id} is not currently running on this node"),
+            })),
+        )
+            .into_response();
+    };
+    let _ = tx.send(true);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "job_id": job_id,
+            "cancelled": true,
+        })),
+    )
+        .into_response()
 }
 
 /// Bind and serve the control HTTP API on a Unix socket, Windows Named Pipe, or TCP address.
@@ -487,6 +596,45 @@ impl ControlClient {
         }
         let bytes = resp.read_all_bytes().await?;
         Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub async fn set_draining(&self, draining: bool) -> Result<bool> {
+        let payload = serde_json::to_vec(&DrainRequest { draining })?;
+        let resp = self
+            .transport
+            .request(
+                "POST",
+                "/v1/node/drain",
+                &[("Content-Type", "application/json")],
+                Some(&payload),
+            )
+            .await?;
+        if !resp.is_success() {
+            return Err(resp.into_api_error().await.into());
+        }
+        let bytes = resp.read_all_bytes().await?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes)?;
+        Ok(v.get("draining")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(draining))
+    }
+
+    pub async fn trigger_pool_warmup(&self, pool_name: &str) -> Result<()> {
+        let path = format!("/v1/pools/{pool_name}/warmup");
+        let resp = self.transport.request("POST", &path, &[], None).await?;
+        if !resp.is_success() {
+            return Err(resp.into_api_error().await.into());
+        }
+        Ok(())
+    }
+
+    pub async fn cancel_job(&self, job_id: u64) -> Result<()> {
+        let path = format!("/v1/jobs/{job_id}/cancel");
+        let resp = self.transport.request("POST", &path, &[], None).await?;
+        if !resp.is_success() {
+            return Err(resp.into_api_error().await.into());
+        }
+        Ok(())
     }
 
     pub async fn stream_logs(

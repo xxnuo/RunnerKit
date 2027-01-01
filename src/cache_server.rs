@@ -1,3 +1,4 @@
+use crate::fleet::{validate_advertise_url, CachePeerInfo};
 use crate::oskit_runner::mint_runtime_jwt_with_secret;
 use crate::statedb::{now_ms, CacheEntryRecord, StateDb};
 use crate::webhook::{constant_time_eq, hmac_sha256};
@@ -10,17 +11,20 @@ use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::{stream, StreamExt};
+use reqwest::Client;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 const GIB: u64 = 1024 * 1024 * 1024;
+pub const NO_FORWARD_HEADER: &str = "x-runnerkit-no-forward";
 
 /// Maximum body size accepted by JSON / Protobuf / XML metadata endpoints.
 pub const MAX_META_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -44,6 +48,78 @@ pub struct CacheStatus {
     pub hit_rate: f64,
     pub bytes_served: u64,
     pub bytes_stored: u64,
+    #[serde(default)]
+    pub upstream_hits: u64,
+    #[serde(default)]
+    pub upstream_bytes_fetched: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerLookupResponse {
+    pub id: String,
+    #[serde(default)]
+    pub cache_id: u64,
+    pub key: String,
+    #[serde(default)]
+    pub version: String,
+    pub size_bytes: u64,
+}
+
+struct UpstreamPullThrough {
+    enabled: AtomicBool,
+    hub_url: Mutex<Option<String>>,
+    fleet_token: Mutex<Option<String>>,
+    peers: Mutex<Vec<CachePeerInfo>>,
+    lookup_client: Client,
+    download_client: Client,
+}
+
+impl UpstreamPullThrough {
+    fn new() -> Self {
+        let lookup_client = Client::builder()
+            .timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        let download_client = Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self {
+            enabled: AtomicBool::new(false),
+            hub_url: Mutex::new(None),
+            fleet_token: Mutex::new(None),
+            peers: Mutex::new(Vec::new()),
+            lookup_client,
+            download_client,
+        }
+    }
+
+    fn candidate_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let hub = self
+            .hub_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(u) = hub.as_deref().and_then(|s| validate_advertise_url(s).ok()) {
+            out.push(u);
+        }
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for peer in peers {
+            if let Ok(clean) = validate_advertise_url(&peer.base_url) {
+                if !out
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&clean))
+                {
+                    out.push(clean);
+                }
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +161,7 @@ pub struct CacheServerState {
     pending_v1: Arc<Mutex<HashMap<u64, PendingV1>>>,
     pending_v2: Arc<Mutex<HashMap<String, PendingV2>>>,
     prune_lock: Arc<tokio::sync::Mutex<()>>,
+    upstream: Arc<UpstreamPullThrough>,
 }
 
 impl CacheServerState {
@@ -146,7 +223,295 @@ impl CacheServerState {
             pending_v1: Arc::new(Mutex::new(HashMap::new())),
             pending_v2: Arc::new(Mutex::new(HashMap::new())),
             prune_lock: Arc::new(tokio::sync::Mutex::new(())),
+            upstream: Arc::new(UpstreamPullThrough::new()),
         })
+    }
+
+    pub fn with_pull_through(
+        self,
+        enabled: bool,
+        hub_url: Option<String>,
+        fleet_token: Option<String>,
+    ) -> Self {
+        self.upstream.enabled.store(enabled, Ordering::Release);
+        *self
+            .upstream
+            .hub_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hub_url
+            .as_deref()
+            .and_then(|s| validate_advertise_url(s).ok());
+        *self
+            .upstream
+            .fleet_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = fleet_token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    pub fn update_cache_peers(&self, peers: Vec<CachePeerInfo>) {
+        let mut clean = Vec::with_capacity(peers.len());
+        for mut p in peers {
+            if let Ok(url) = validate_advertise_url(&p.base_url) {
+                p.base_url = url;
+                clean.push(p);
+            }
+        }
+        *self
+            .upstream
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = clean;
+    }
+
+    pub fn pull_through_enabled(&self) -> bool {
+        self.upstream.enabled.load(Ordering::Acquire)
+    }
+
+    /// Local-only cache lookup used by `/api/v1/cache/peer/lookup`. NEVER forwards outward.
+    pub fn lookup_local_for_peer(
+        &self,
+        keys: &[String],
+        version: &str,
+    ) -> Result<Option<CacheEntryRecord>> {
+        let Some(hit) =
+            self.db
+                .lookup_cache_entry_with_metrics(keys, version, now_ms(), false, false)?
+        else {
+            return Ok(None);
+        };
+        let path = self.root_dir.join(&hit.rel_path);
+        if !path.exists() {
+            let _ = self.db.remove_cache_entry(&hit.entry_id);
+            return Ok(None);
+        }
+        Ok(Some(hit))
+    }
+
+    /// Streams a local cache blob to an authenticated peer node (`/api/v1/cache/peer/blob/{id}`).
+    pub async fn serve_peer_blob(&self, id: &str) -> Response {
+        let entry = match self.db.get_cache_entry_by_id_or_cache_id(id) {
+            Ok(Some(e)) => e,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(err) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
+            }
+        };
+        let path = self.root_dir.join(&entry.rel_path);
+        let meta = match tokio::fs::metadata(&path).await {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let _ = self.db.remove_cache_entry(&entry.entry_id);
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        };
+        let total_size = meta.len();
+        let file = match tokio::fs::File::open(&path).await {
+            Ok(f) => f,
+            Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        };
+        let tracker = ServedBytesTracker::new(self.db.clone(), entry.entry_id.clone());
+        let s = stream::unfold((file, tracker), |(mut f, mut tracker)| async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            match f.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    tracker.flush();
+                    None
+                }
+                Ok(n) => {
+                    buf.truncate(n);
+                    tracker.record(n as u64);
+                    Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), (f, tracker)))
+                }
+            }
+        });
+        let mut resp = Response::new(Body::from_stream(s));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        if let Ok(len) = HeaderValue::from_str(&total_size.to_string()) {
+            resp.headers_mut().insert(header::CONTENT_LENGTH, len);
+        }
+        resp
+    }
+
+    async fn resolve_lookup_with_pull_through(
+        &self,
+        keys: &[String],
+        version: &str,
+        headers: &HeaderMap,
+    ) -> Result<Option<CacheEntryRecord>> {
+        if let Some(hit) =
+            self.db
+                .lookup_cache_entry_with_metrics(keys, version, now_ms(), true, false)?
+        {
+            let path = self.root_dir.join(&hit.rel_path);
+            if tokio::fs::metadata(&path).await.is_ok() {
+                return Ok(Some(hit));
+            }
+            let _ = self.db.remove_cache_entry(&hit.entry_id);
+        }
+
+        if !keys.is_empty() && self.pull_through_enabled() && !has_no_forward_header(headers) {
+            let candidates = self.upstream.candidate_urls();
+            let primary_key = keys.first().map(String::as_str).unwrap_or("");
+            let restore_keys = if keys.len() > 1 { &keys[1..] } else { &[] };
+            for base_url in candidates {
+                match self
+                    .fetch_from_peer(&base_url, primary_key, restore_keys, version)
+                    .await
+                {
+                    Ok(Some(entry)) => {
+                        tracing::info!(
+                            "[cache] pull-through hit from {base_url}: key={:?} ({} bytes)",
+                            entry.key,
+                            entry.size_bytes
+                        );
+                        return Ok(Some(entry));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::debug!("[cache] pull-through peer {base_url} skipped: {err}");
+                    }
+                }
+            }
+        }
+
+        self.db.record_cache_miss()?;
+        Ok(None)
+    }
+
+    async fn fetch_from_peer(
+        &self,
+        base_url: &str,
+        primary_key: &str,
+        restore_keys: &[String],
+        version: &str,
+    ) -> Result<Option<CacheEntryRecord>> {
+        let token = self
+            .upstream
+            .fleet_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let lookup_url = format!("{base_url}/api/v1/cache/peer/lookup");
+        let mut query_pairs: Vec<(&str, String)> = vec![
+            ("key", primary_key.to_string()),
+            ("version", version.to_string()),
+        ];
+        if !restore_keys.is_empty() {
+            query_pairs.push(("restore_keys", restore_keys.join(",")));
+        }
+
+        let mut req = self
+            .upstream
+            .lookup_client
+            .get(&lookup_url)
+            .query(&query_pairs)
+            .header(NO_FORWARD_HEADER, "1");
+        if let Some(tok) = token.as_deref() {
+            req = req.bearer_auth(tok);
+        }
+
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let peer_hit: PeerLookupResponse = resp.json().await?;
+        if peer_hit.id.is_empty() {
+            return Ok(None);
+        }
+
+        let blob_url = format!("{base_url}/api/v1/cache/peer/blob/{}", peer_hit.id);
+        let mut blob_req = self
+            .upstream
+            .download_client
+            .get(&blob_url)
+            .header(NO_FORWARD_HEADER, "1");
+        if let Some(tok) = token.as_deref() {
+            blob_req = blob_req.bearer_auth(tok);
+        }
+        let blob_resp = blob_req.send().await?;
+        if !blob_resp.status().is_success() {
+            return Ok(None);
+        }
+
+        let staging_path = self
+            .staging_dir
+            .join(format!("pull-{}.bin", uuid::Uuid::new_v4()));
+        let download_res: Result<u64> = async {
+            let mut file = tokio::fs::File::create(&staging_path).await?;
+            let mut body_stream = blob_resp.bytes_stream();
+            let mut total: u64 = 0;
+            let limit = self.max_bytes.max(MAX_CHUNK_BODY_BYTES);
+            while let Some(chunk_res) = body_stream.next().await {
+                let chunk = chunk_res?;
+                total = total.saturating_add(chunk.len() as u64);
+                if total > limit {
+                    anyhow::bail!("peer cache blob exceeds local cache limit ({limit} bytes)");
+                }
+                file.write_all(&chunk).await?;
+            }
+            file.flush().await?;
+            Ok(total)
+        }
+        .await;
+
+        let written = match download_res {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&staging_path).await;
+                return Err(err);
+            }
+        };
+
+        if peer_hit.size_bytes > 0 && written != peer_hit.size_bytes {
+            let _ = tokio::fs::remove_file(&staging_path).await;
+            anyhow::bail!(
+                "peer cache blob size mismatch: expected {}, got {written}",
+                peer_hit.size_bytes
+            );
+        }
+
+        let entry_id = uuid::Uuid::new_v4().to_string();
+        let rel_path = format!("blobs/{entry_id}.bin");
+        let dst = self.root_dir.join(&rel_path);
+        if let Err(err) = tokio::fs::rename(&staging_path, &dst).await {
+            let _ = tokio::fs::remove_file(&staging_path).await;
+            return Err(err.into());
+        }
+
+        let cache_id = self.db.next_cache_id()?;
+        let ts = now_ms();
+        let entry = CacheEntryRecord {
+            entry_id,
+            cache_id,
+            key: peer_hit.key,
+            version: if peer_hit.version.is_empty() {
+                version.to_string()
+            } else {
+                peer_hit.version
+            },
+            size_bytes: written,
+            created_at_ms: ts,
+            last_access_ms: ts,
+            rel_path,
+        };
+        if let Err(err) = self.db.put_cache_entry(&entry) {
+            let _ = tokio::fs::remove_file(&dst).await;
+            return Err(err);
+        }
+        let _ = self.db.record_upstream_fetch(written);
+        if let Err(err) = self.prune_to_bytes(self.max_bytes).await {
+            tracing::warn!("cache LRU prune error after pull-through: {err}");
+        }
+        Ok(Some(entry))
     }
 
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
@@ -194,6 +559,8 @@ impl CacheServerState {
             hit_rate,
             bytes_served: m.bytes_served,
             bytes_stored: m.bytes_stored,
+            upstream_hits: m.upstream_hits,
+            upstream_bytes_fetched: m.upstream_bytes_fetched,
         })
     }
 
@@ -402,6 +769,17 @@ impl CacheServerState {
         ));
         format!("{plain}?exp={exp}&sig={sig}")
     }
+}
+
+fn has_no_forward_header(headers: &HeaderMap) -> bool {
+    headers
+        .get(NO_FORWARD_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let trimmed = s.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
 }
 
 fn clear_staging_dir(staging_dir: &FsPath) {
@@ -797,7 +1175,10 @@ async fn v1_find_cache(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .collect();
-    let hit = match state.db.lookup_cache_entry(&keys, &q.version, now_ms()) {
+    let hit = match state
+        .resolve_lookup_with_pull_through(&keys, &q.version, &headers)
+        .await
+    {
         Ok(Some(e)) => e,
         Ok(None) => return StatusCode::NO_CONTENT.into_response(),
         Err(err) => {
@@ -1178,7 +1559,10 @@ async fn v2_get_download_url(
     }
     keys.extend(req.restore_keys);
 
-    let resp = match state.db.lookup_cache_entry(&keys, &req.version, now_ms()) {
+    let resp = match state
+        .resolve_lookup_with_pull_through(&keys, &req.version, &headers)
+        .await
+    {
         Ok(Some(hit)) => {
             let base = state.base_url(&headers);
             let url = state.sign_blob_url(&base, "/_blobs", &hit.entry_id, "download");

@@ -1,7 +1,7 @@
 use crate::budget::ResourceBudget;
-use crate::cache_server::{CachePruneResult, CacheServerState};
+use crate::cache_server::{CachePruneResult, CacheServerState, PeerLookupResponse};
 use crate::config::{FleetRole, PoolConfig, RuntimePaths};
-use crate::control::{ControlClient, PruneRequest};
+use crate::control::{ControlClient, DrainRequest, PruneRequest};
 use crate::fleet::{
     host_arch_name, host_os_name, validate_advertise_url, ClusterJobEntry, FleetPoolSnapshot,
     FleetRegistry, HeartbeatResponse, NodeHeartbeatPayload, MAX_HEARTBEAT_RECENT_JOBS,
@@ -12,7 +12,7 @@ use crate::statedb::{now_ms, StateDb};
 use crate::webhook::constant_time_eq;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 
 const DASHBOARD_HTML: &str = include_str!("ui/dashboard.html");
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -53,6 +53,10 @@ pub struct LocalNodeSource {
     pub paths: RuntimePaths,
     pub high_prio_queue: Arc<Mutex<VecDeque<QueuedJob>>>,
     pub scheduler_wakeup: Arc<Notify>,
+    pub draining: Arc<AtomicBool>,
+    pub warmup_trigger_tx: mpsc::Sender<String>,
+    pub running_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
+    pub fleet_change_notify: Arc<Notify>,
 }
 
 impl LocalNodeSource {
@@ -93,6 +97,7 @@ impl LocalNodeSource {
             job_counts,
             recent_jobs,
             cache,
+            draining: self.draining.load(Ordering::Acquire),
             sent_at_ms: now_ms(),
         })
     }
@@ -150,6 +155,7 @@ impl StandaloneControlSource {
             job_counts: status.jobs,
             recent_jobs,
             cache: status.cache,
+            draining: status.draining,
             sent_at_ms: now_ms(),
         })
     }
@@ -364,9 +370,30 @@ pub fn dashboard_router(state: DashboardState) -> Router {
         .route("/api/v1/events/stream", get(handle_events_stream))
         .route("/api/v1/cache", get(handle_cache))
         .route("/api/v1/cache/prune", post(handle_cache_prune))
-        // Internal Fleet communication routes (strictly Bearer / X-RunnerKit-Token authenticated)
+        // Operator control-plane mutation routes (admin token + same-origin protected, Hub proxies to remote workers)
+        .route("/api/v1/nodes/{node}/drain", post(handle_node_drain))
+        .route(
+            "/api/v1/nodes/{node}/pools/{pool}/warmup",
+            post(handle_pool_warmup),
+        )
+        .route(
+            "/api/v1/jobs/{node}/{job_id}/cancel",
+            post(handle_job_cancel),
+        )
+        // Internal Fleet communication & L2 cache pull-through routes (strictly Bearer / X-RunnerKit-Token authenticated)
         .route("/api/v1/fleet/heartbeat", post(handle_fleet_heartbeat))
         .route("/api/v1/fleet/wakeup", post(handle_fleet_wakeup))
+        .route("/api/v1/cache/peer/lookup", get(handle_cache_peer_lookup))
+        .route("/api/v1/cache/peer/blob/{id}", get(handle_cache_peer_blob))
+        .route("/api/v1/local/drain", post(handle_local_drain))
+        .route(
+            "/api/v1/local/pools/{pool}/warmup",
+            post(handle_local_pool_warmup),
+        )
+        .route(
+            "/api/v1/local/jobs/{job_id}/cancel",
+            post(handle_local_job_cancel),
+        )
         .route("/api/v1/local/jobs/{job_id}/logs", get(handle_local_logs))
         .route(
             "/api/v1/local/jobs/{job_id}/logs/stream",
@@ -700,19 +727,469 @@ async fn handle_fleet_heartbeat(
     if !state.verify_fleet_auth(&headers) {
         return unauthorized("missing or invalid fleet token");
     }
+    let ts = now_ms();
     let node_name = payload.node_name.clone();
     state.registry.upsert_heartbeat(payload);
     let wakeups = state.registry.drain_wakeups(&node_name);
+    let cache_peers = state.registry.cache_peers_for(&node_name, ts);
     (
         StatusCode::OK,
         Json(HeartbeatResponse {
             ok: true,
             hub_node: state.registry.hub_node().to_string(),
-            server_time_ms: now_ms(),
+            server_time_ms: ts,
             wakeups,
+            cache_peers,
         }),
     )
         .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Internal Peer L2 Cache Pull-Through Endpoints (strictly fleet_token protected)
+// ---------------------------------------------------------------------------
+
+fn parse_peer_lookup_query(raw: &str) -> (Vec<String>, String) {
+    let mut keys: Vec<String> = Vec::new();
+    let mut restore_keys: Vec<String> = Vec::new();
+    let mut version = String::new();
+    for pair in raw.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded = percent_decode_query_val(v);
+        match k {
+            "key" => {
+                let t = decoded.trim();
+                if !t.is_empty() {
+                    keys.push(t.to_string());
+                }
+            }
+            "keys" | "restore_keys" => {
+                for part in decoded.split(',') {
+                    let t = part.trim();
+                    if !t.is_empty() {
+                        restore_keys.push(t.to_string());
+                    }
+                }
+            }
+            "version" => version = decoded,
+            _ => {}
+        }
+    }
+    keys.extend(restore_keys);
+    (keys, version)
+}
+
+fn percent_decode_query_val(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn handle_cache_peer_lookup(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !state.verify_fleet_auth(&headers) {
+        return unauthorized("missing or invalid fleet token");
+    }
+    let (keys, version) = parse_peer_lookup_query(uri.query().unwrap_or(""));
+    if keys.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "missing key parameter" })),
+        )
+            .into_response();
+    }
+    let LocalSource::InProcess(src) = &state.local else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // STRICTLY local StateDb lookup only — NEVER forward outward to prevent loops.
+    match src.cache.lookup_local_for_peer(&keys, &version) {
+        Ok(Some(hit)) => (
+            StatusCode::OK,
+            Json(PeerLookupResponse {
+                id: hit.entry_id,
+                cache_id: hit.cache_id,
+                key: hit.key,
+                version: hit.version,
+                size_bytes: hit.size_bytes,
+            }),
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_cache_peer_blob(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !state.verify_fleet_auth(&headers) {
+        return unauthorized("missing or invalid fleet token");
+    }
+    let LocalSource::InProcess(src) = &state.local else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    src.cache.serve_peer_blob(&id).await
+}
+
+// ---------------------------------------------------------------------------
+// Operator Control-Plane Endpoints (Drain / Pool Warmup / Job Cancel)
+// ---------------------------------------------------------------------------
+
+async fn apply_local_drain(state: &DashboardState, draining: bool) -> Response {
+    match &state.local {
+        LocalSource::InProcess(src) => {
+            src.draining.store(draining, Ordering::Release);
+            if !draining {
+                src.scheduler_wakeup.notify_one();
+            }
+            src.fleet_change_notify.notify_one();
+            state.refresh_local_snapshot().await;
+            state.registry.notify_changed();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "node_name": src.node_name,
+                    "draining": draining,
+                })),
+            )
+                .into_response()
+        }
+        LocalSource::Control(src) => match src.client.set_draining(draining).await {
+            Ok(val) => {
+                state.refresh_local_snapshot().await;
+                state.registry.notify_changed();
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "node_name": state.registry.hub_node(),
+                        "draining": val,
+                    })),
+                )
+                    .into_response()
+            }
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response(),
+        },
+        LocalSource::None => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "hub has no local scheduler" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn apply_local_pool_warmup(state: &DashboardState, pool_name: &str) -> Response {
+    match &state.local {
+        LocalSource::InProcess(src) => {
+            let Some(pool) = src
+                .pools
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(pool_name.trim()))
+            else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "ok": false,
+                        "error": format!("pool {:?} not found", pool_name),
+                    })),
+                )
+                    .into_response();
+            };
+            let canonical = pool.name.clone();
+            match src.warmup_trigger_tx.try_send(canonical.clone()) {
+                Ok(()) => (
+                    StatusCode::ACCEPTED,
+                    Json(json!({
+                        "ok": true,
+                        "node_name": src.node_name,
+                        "pool": canonical,
+                        "queued": true,
+                    })),
+                )
+                    .into_response(),
+                Err(err) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(
+                        json!({ "ok": false, "error": format!("failed to enqueue warmup: {err}") }),
+                    ),
+                )
+                    .into_response(),
+            }
+        }
+        LocalSource::Control(src) => match src.client.trigger_pool_warmup(pool_name).await {
+            Ok(()) => (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "ok": true,
+                    "node_name": state.registry.hub_node(),
+                    "pool": pool_name,
+                    "queued": true,
+                })),
+            )
+                .into_response(),
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response(),
+        },
+        LocalSource::None => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "hub has no local scheduler" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn apply_local_job_cancel(state: &DashboardState, job_id: u64) -> Response {
+    match &state.local {
+        LocalSource::InProcess(src) => {
+            let tx_opt = {
+                src.running_cancels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&job_id)
+                    .cloned()
+            };
+            let Some(tx) = tx_opt else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "ok": false,
+                        "error": format!("job #{job_id} is not currently running on this node"),
+                    })),
+                )
+                    .into_response();
+            };
+            let _ = tx.send(true);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "node_name": src.node_name,
+                    "job_id": job_id,
+                    "cancelled": true,
+                })),
+            )
+                .into_response()
+        }
+        LocalSource::Control(src) => match src.client.cancel_job(job_id).await {
+            Ok(()) => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "node_name": state.registry.hub_node(),
+                    "job_id": job_id,
+                    "cancelled": true,
+                })),
+            )
+                .into_response(),
+            Err(err) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response(),
+        },
+        LocalSource::None => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "hub has no local scheduler" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn proxy_remote_post(
+    state: &DashboardState,
+    node: &str,
+    remote_path: &str,
+    json_body: Option<serde_json::Value>,
+) -> Response {
+    let Some(target) = state.registry.find_node(node, now_ms()) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("node {node:?} not found in fleet registry") })),
+        )
+            .into_response();
+    };
+    let Some(adv_url) = target
+        .payload
+        .advertise_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": format!("node {node:?} does not advertise a control endpoint") })),
+        )
+            .into_response();
+    };
+    let clean_adv = match validate_advertise_url(adv_url) {
+        Ok(u) => u,
+        Err(reason) => return forbidden(&format!("blocked unsafe worker advertise_url: {reason}")),
+    };
+    let url = format!("{clean_adv}{remote_path}");
+    let mut req = state.http_client.post(&url);
+    if let Some(tok) = state.fleet_token.as_deref() {
+        req = req.bearer_auth(tok);
+    }
+    if let Some(body) = json_body {
+        req = req.json(&body);
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let bytes = resp.bytes().await.unwrap_or_default();
+            let mut out = Response::new(Body::from(bytes));
+            *out.status_mut() = status;
+            out.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            out
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": format!("failed to forward request to {node}: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_node_drain(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Path(node): Path<String>,
+    Json(req): Json<DrainRequest>,
+) -> Response {
+    if !verify_same_origin(&headers) {
+        return forbidden("cross-origin mutation request blocked");
+    }
+    if !state.verify_admin_auth(&headers) {
+        return unauthorized("missing or invalid dashboard admin token");
+    }
+    if state.is_local_node_name(&node) {
+        return apply_local_drain(&state, req.draining).await;
+    }
+    proxy_remote_post(
+        &state,
+        &node,
+        "/api/v1/local/drain",
+        Some(json!({ "draining": req.draining })),
+    )
+    .await
+}
+
+async fn handle_pool_warmup(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Path((node, pool)): Path<(String, String)>,
+) -> Response {
+    if !verify_same_origin(&headers) {
+        return forbidden("cross-origin mutation request blocked");
+    }
+    if !state.verify_admin_auth(&headers) {
+        return unauthorized("missing or invalid dashboard admin token");
+    }
+    if state.is_local_node_name(&node) {
+        return apply_local_pool_warmup(&state, &pool).await;
+    }
+    proxy_remote_post(
+        &state,
+        &node,
+        &format!("/api/v1/local/pools/{pool}/warmup"),
+        None,
+    )
+    .await
+}
+
+async fn handle_job_cancel(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Path((node, job_id)): Path<(String, u64)>,
+) -> Response {
+    if !verify_same_origin(&headers) {
+        return forbidden("cross-origin mutation request blocked");
+    }
+    if !state.verify_admin_auth(&headers) {
+        return unauthorized("missing or invalid dashboard admin token");
+    }
+    if state.is_local_node_name(&node) {
+        return apply_local_job_cancel(&state, job_id).await;
+    }
+    proxy_remote_post(
+        &state,
+        &node,
+        &format!("/api/v1/local/jobs/{job_id}/cancel"),
+        None,
+    )
+    .await
+}
+
+async fn handle_local_drain(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Json(req): Json<DrainRequest>,
+) -> Response {
+    if !state.verify_fleet_auth(&headers) {
+        return unauthorized("missing or invalid fleet token");
+    }
+    apply_local_drain(&state, req.draining).await
+}
+
+async fn handle_local_pool_warmup(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Path(pool): Path<String>,
+) -> Response {
+    if !state.verify_fleet_auth(&headers) {
+        return unauthorized("missing or invalid fleet token");
+    }
+    apply_local_pool_warmup(&state, &pool).await
+}
+
+async fn handle_local_job_cancel(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Path(job_id): Path<u64>,
+) -> Response {
+    if !state.verify_fleet_auth(&headers) {
+        return unauthorized("missing or invalid fleet token");
+    }
+    apply_local_job_cancel(&state, job_id).await
 }
 
 async fn handle_fleet_wakeup(
@@ -1336,6 +1813,10 @@ mod tests {
             paths,
             high_prio_queue: Arc::new(Mutex::new(VecDeque::new())),
             scheduler_wakeup: Arc::new(Notify::new()),
+            draining: Arc::new(AtomicBool::new(false)),
+            warmup_trigger_tx: mpsc::channel(8).0,
+            running_cancels: Arc::new(Mutex::new(HashMap::new())),
+            fleet_change_notify: Arc::new(Notify::new()),
         };
         let reg = FleetRegistry::new("dash-node".into(), FleetRole::Hub, 15);
         let state = DashboardState::new(
@@ -1535,7 +2016,10 @@ mod tests {
                 hit_rate: 0.0,
                 bytes_served: 0,
                 bytes_stored: 0,
+                upstream_hits: 0,
+                upstream_bytes_fetched: 0,
             },
+            draining: false,
             sent_at_ms: now_ms(),
         };
 

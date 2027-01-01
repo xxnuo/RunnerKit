@@ -89,6 +89,8 @@ h1{margin:4px 0 0;font:700 26px/1.15 var(--f-display);color:var(--ink)}
 .btn.primary:hover{background:var(--primary-hover)}
 .btn.ember{border-color:rgba(224,180,32,.5);background:rgba(224,180,32,.14);color:var(--ember-text);font-weight:600}
 .btn.ember:hover{background:rgba(224,180,32,.22)}
+.btn.danger{border-color:rgba(242,139,130,.5);background:rgba(242,139,130,.12);color:var(--bad);font-weight:600}
+.btn.danger:hover{background:rgba(242,139,130,.22)}
 .btn.sm{height:28px;padding:0 10px;font-size:12px}
 .btn svg{width:14px;height:14px;flex:none}
 .btn:disabled{opacity:.5;cursor:not-allowed}
@@ -300,6 +302,7 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
         </button>
       </div>
     </header>
+    <div class="notice" id="opsNotice" hidden></div>
 
     <!-- 视图 1：集群总览 -->
     <section id="view-overview" class="view">
@@ -439,9 +442,9 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
           <div class="kpi-foot">精确键与前缀键均未命中</div>
         </article>
         <article class="kpi">
-          <div class="kpi-label">累计节省传输字节数</div>
+          <div class="kpi-label">累计节省传输与跨节点回源</div>
           <div class="kpi-val sm" style="color:var(--ember-text)" id="cacheServed">0 B</div>
-          <div class="kpi-foot" id="cacheStoredFoot">累计写入 0 B</div>
+          <div class="kpi-foot" id="cacheStoredFoot">累计写入 0 B · 跨节点回源 0 次 (0 B)</div>
         </article>
       </div>
 
@@ -492,9 +495,10 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
                 <th>命中 / 未命中</th>
                 <th>命中率</th>
                 <th>节省流量</th>
+                <th>跨节点回源命中与流量</th>
               </tr>
             </thead>
-            <tbody id="cacheNodesBody"><tr><td colspan="8" class="empty">暂无缓存节点数据</td></tr></tbody>
+            <tbody id="cacheNodesBody"><tr><td colspan="9" class="empty">暂无缓存节点数据</td></tr></tbody>
           </table>
         </div>
       </section>
@@ -752,9 +756,17 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
               '<td class="mono">' + p.cpus + 'c / ' + p.memory_mib + ' MiB</td>' +
               '<td class="mono">' + esc(p.toolchain_volume) + '</td>' +
               '<td>' + warm + '</td>' +
+              '<td><button type="button" class="btn sm" data-warmup-node="' + esc(n.node_name) + '" data-warmup-pool="' + esc(p.name) + '">手动预热</button></td>' +
             '</tr>';
           }).join('')
-        : '<tr><td colspan="7" class="empty">该节点未配置构建池（纯调度角色）</td></tr>';
+        : '<tr><td colspan="8" class="empty">该节点未配置构建池（纯调度角色）</td></tr>';
+
+      var drainPill = n.draining
+        ? '<span class="pill warn"><span class="dot warn"></span>维护排空中</span>'
+        : '';
+      var drainBtn = n.draining
+        ? '<button type="button" class="btn sm ember" data-drain-node="' + esc(n.node_name) + '" data-drain-target="false">恢复调度</button>'
+        : '<button type="button" class="btn sm" data-drain-node="' + esc(n.node_name) + '" data-drain-target="true">维护排空</button>';
 
       return '<article class="node-card">' +
         '<div class="node-top">' +
@@ -762,6 +774,7 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
             '<div class="node-title">' +
               '<span class="node-name">' + esc(n.node_name) + '</span>' +
               healthBadge(n.health) +
+              drainPill +
               '<span class="chip">' + esc(n.host_os) + '/' + esc(n.host_arch) + '</span>' +
               '<span class="role-tag">' + esc(roleText(n.role)) + '</span>' +
             '</div>' +
@@ -769,13 +782,14 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
               ' · 运行时长: ' + (n.uptime_secs || 0) + 's · 版本: v' + esc(n.version || '0.2.0') +
               (n.advertise_url ? ' · 地址: ' + esc(n.advertise_url) : '') + '</div>' +
           '</div>' +
+          '<div style="display:flex;gap:8px;align-items:center">' + drainBtn + '</div>' +
         '</div>' +
         '<div class="node-meters">' +
           '<div class="meter"><div class="meter-head"><span>vCPU 预算</span><span>' + (b.allocated_vcpus || 0) + ' / ' + (b.max_vcpus || 0) + '</span></div><div class="bar"><div class="fill" style="width:' + cpuPct + '%"></div></div></div>' +
           '<div class="meter"><div class="meter-head"><span>内存预算</span><span>' + (b.allocated_memory_mib || 0) + ' / ' + (b.max_memory_mib || 0) + ' MiB</span></div><div class="bar"><div class="fill moss" style="width:' + memPct + '%"></div></div></div>' +
           '<div class="meter"><div class="meter-head"><span>L2 缓存</span><span>' + fmtBytes(c.total_bytes || 0) + ' / ' + fmtBytes(c.max_bytes || 0) + '</span></div><div class="bar"><div class="fill" style="width:' + cachePct + '%"></div></div></div>' +
         '</div>' +
-        '<div class="table-wrap"><table><thead><tr><th>构建池</th><th>OCI 平台</th><th>标签组</th><th>并发槽位</th><th>单 VM 规格</th><th>L1 工具链卷</th><th>快照模式</th></tr></thead><tbody>' + poolRows + '</tbody></table></div>' +
+        '<div class="table-wrap"><table><thead><tr><th>构建池</th><th>OCI 平台</th><th>标签组</th><th>并发槽位</th><th>单 VM 规格</th><th>L1 工具链卷</th><th>快照模式</th><th>操作</th></tr></thead><tbody>' + poolRows + '</tbody></table></div>' +
       '</article>';
     }).join('');
   }
@@ -815,6 +829,10 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
       var retryNote = j.retry_count > 0
         ? '<div style="font-size:11px;color:var(--muted);margin-top:2px">重试 ' + esc(j.retry_count) + ' 次</div>'
         : '';
+      var canCancel = j.status === 'running' || j.status === 'dispatched';
+      var cancelBtn = canCancel
+        ? ' <button type="button" class="btn sm danger" data-cancel-node="' + esc(j.node_name) + '" data-cancel-job="' + esc(j.job_id) + '">取消</button>'
+        : '';
       return '<tr class="clickable" data-node="' + esc(j.node_name) + '" data-job="' + esc(j.job_id) + '" data-repo="' + esc(j.repo) + '" data-name="' + esc(j.name) + '">' +
         '<td class="mono">#' + esc(j.job_id) + '</td>' +
         '<td><div>' + esc(j.repo) + '</div><div style="font-size:12px;color:var(--muted)">' + esc(j.name) + '</div>' + errLine + '</td>' +
@@ -825,7 +843,7 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
         '<td class="mono">' + fmtMs(j.vm_boot_ms) + '</td>' +
         '<td class="mono">' + fmtMs(j.duration_ms) + '</td>' +
         '<td class="mono">' + (j.exit_code == null ? '--' : esc(j.exit_code)) + '</td>' +
-        '<td><button type="button" class="btn sm" data-open-log="1">查看日志</button></td>' +
+        '<td style="white-space:nowrap"><button type="button" class="btn sm" data-open-log="1">查看日志</button>' + cancelBtn + '</td>' +
       '</tr>';
     }).join('');
   }
@@ -838,7 +856,9 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
     var rate = ((cache.hit_rate || 0) * 100).toFixed(1) + '%';
     document.getElementById('cacheHitRateFoot').textContent = '命中率 ' + rate;
     document.getElementById('cacheServed').textContent = fmtBytes(cache.bytes_served || 0);
-    document.getElementById('cacheStoredFoot').textContent = '累计写入 ' + fmtBytes(cache.bytes_stored || 0);
+    document.getElementById('cacheStoredFoot').textContent =
+      '累计写入 ' + fmtBytes(cache.bytes_stored || 0) +
+      ' · 跨节点回源 ' + (cache.upstream_hits || 0) + ' 次 (' + fmtBytes(cache.upstream_bytes_fetched || 0) + ')';
     var p = pct(cache.total_bytes || 0, cache.max_bytes || 0);
     document.getElementById('cacheQuotaText').textContent = fmtBytes(cache.total_bytes || 0) + ' / ' + fmtBytes(cache.max_bytes || 0) + ' (' + p.toFixed(1) + '%)';
     setBar(document.getElementById('cacheQuotaBar'), cache.total_bytes || 0, cache.max_bytes || 0);
@@ -846,7 +866,7 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
     var tbody = document.getElementById('cacheNodesBody');
     var nodes = cache.nodes || [];
     if (!nodes.length) {
-      tbody.innerHTML = '<tr><td colspan="8" class="empty">暂无缓存节点数据</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="9" class="empty">暂无缓存节点数据</td></tr>';
     } else {
       tbody.innerHTML = nodes.map(function (n) {
         return '<tr>' +
@@ -858,6 +878,7 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
           '<td class="mono">' + (n.hits || 0) + ' / ' + (n.misses || 0) + '</td>' +
           '<td class="mono">' + ((n.hit_rate || 0) * 100).toFixed(1) + '%</td>' +
           '<td class="mono">' + fmtBytes(n.bytes_served || 0) + '</td>' +
+          '<td class="mono">' + (n.upstream_hits || 0) + ' 次 / ' + fmtBytes(n.upstream_bytes_fetched || 0) + '</td>' +
         '</tr>';
       }).join('');
     }
@@ -1074,8 +1095,94 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
     if (ev.key === 'Escape') closeDrawer();
   });
 
+  function showOpsNotice(kind, text) {
+    var el = document.getElementById('opsNotice');
+    el.hidden = false;
+    el.className = 'notice ' + kind;
+    el.textContent = text;
+  }
+
+  function adminHeaders() {
+    var tokenEl = document.getElementById('pruneToken');
+    var token = tokenEl ? tokenEl.value.trim() : '';
+    var headers = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = 'Bearer ' + token;
+    return headers;
+  }
+
+  function postOpsAction(url, body, okMsg, btn) {
+    if (btn) btn.disabled = true;
+    fetch(url, {
+      method: 'POST',
+      headers: adminHeaders(),
+      body: body != null ? JSON.stringify(body) : undefined
+    })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (data) {
+          return { ok: r.ok, status: r.status, data: data };
+        });
+      })
+      .then(function (res) {
+        if (!res.ok) {
+          var msg = res.status === 401
+            ? '鉴权失败 (401)：请在双层缓存中心填写管理令牌后重试'
+            : '操作失败 (HTTP ' + res.status + ')：' + (res.data.error || '未知错误');
+          showOpsNotice('bad', msg);
+          return;
+        }
+        showOpsNotice('ok', okMsg);
+        fetchOverview();
+        if (state.view === 'jobs') fetchJobs();
+      })
+      .catch(function (err) {
+        showOpsNotice('bad', '请求异常：' + String(err));
+      })
+      .finally(function () {
+        if (btn) btn.disabled = false;
+      });
+  }
+
+  document.getElementById('nodesContainer').addEventListener('click', function (ev) {
+    var drainBtn = ev.target.closest('button[data-drain-node]');
+    if (drainBtn) {
+      var node = drainBtn.getAttribute('data-drain-node');
+      var target = drainBtn.getAttribute('data-drain-target') === 'true';
+      postOpsAction(
+        '/api/v1/nodes/' + encodeURIComponent(node) + '/drain',
+        { draining: target },
+        target ? ('节点 ' + node + ' 已进入维护排空模式') : ('节点 ' + node + ' 已恢复正常调度'),
+        drainBtn
+      );
+      return;
+    }
+    var warmBtn = ev.target.closest('button[data-warmup-pool]');
+    if (warmBtn) {
+      var wNode = warmBtn.getAttribute('data-warmup-node');
+      var pool = warmBtn.getAttribute('data-warmup-pool');
+      postOpsAction(
+        '/api/v1/nodes/' + encodeURIComponent(wNode) + '/pools/' + encodeURIComponent(pool) + '/warmup',
+        null,
+        '已触发节点 ' + wNode + ' 构建池 ' + pool + ' 手动预热',
+        warmBtn
+      );
+    }
+  });
+
   ['overviewJobsBody', 'jobsTableBody'].forEach(function (id) {
     document.getElementById(id).addEventListener('click', function (ev) {
+      var cancelBtn = ev.target.closest('button[data-cancel-job]');
+      if (cancelBtn) {
+        ev.stopPropagation();
+        var cNode = cancelBtn.getAttribute('data-cancel-node');
+        var cJob = cancelBtn.getAttribute('data-cancel-job');
+        postOpsAction(
+          '/api/v1/jobs/' + encodeURIComponent(cNode) + '/' + encodeURIComponent(cJob) + '/cancel',
+          null,
+          '已向节点 ' + cNode + ' 发送任务 #' + cJob + ' 取消指令',
+          cancelBtn
+        );
+        return;
+      }
       var tr = ev.target.closest('tr[data-job]');
       if (!tr) return;
       openLogDrawer(
