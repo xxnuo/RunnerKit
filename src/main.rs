@@ -5,7 +5,10 @@ use runnerkit::config::{
     default_home_dir, FleetRole, PoolConfig, PoolPlatform, RunnerKitConfig, RuntimePaths,
 };
 use runnerkit::control::ControlClient;
-use runnerkit::dashboard::{dashboard_router, DashboardState, LocalSource, StandaloneControlSource};
+use runnerkit::dashboard::{
+    dashboard_router, DashboardState, LocalSource, StandaloneControlSource,
+};
+use runnerkit::doctor;
 use runnerkit::fleet::{FleetNodeSnapshot, FleetRegistry};
 use runnerkit::scheduler::{self, RunOptions};
 use runnerkit::service;
@@ -126,6 +129,15 @@ enum Commands {
     Service {
         #[command(subcommand)]
         action: ServiceCommands,
+    },
+    /// Run health and readiness diagnostics (config, disk space, OSKit, GitHub quota)
+    Doctor {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -344,8 +356,9 @@ async fn main() -> Result<()> {
                 if lbls.is_empty() {
                     lbls = vec!["self-hosted".to_string()];
                 }
-                let resolved_platform =
-                    platform.map(Into::into).unwrap_or_else(|| PoolPlatform::infer(&image, &lbls));
+                let resolved_platform = platform
+                    .map(Into::into)
+                    .unwrap_or_else(|| PoolPlatform::infer(&image, &lbls));
                 let vol = toolchain_volume
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| format!("rk-toolchain-{name}"));
@@ -375,8 +388,8 @@ async fn main() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&cfg.pools)?);
                 } else {
                     println!(
-                        "{:<20} {:<8} {:<5} {:<9} {:<6} {:<26} {}",
-                        "NAME", "OS", "CPUS", "MEM(MiB)", "MAX", "VOLUME", "IMAGE"
+                        "{:<20} {:<8} {:<5} {:<9} {:<6} {:<26} IMAGE",
+                        "NAME", "OS", "CPUS", "MEM(MiB)", "MAX", "VOLUME"
                     );
                     for p in &cfg.pools {
                         println!(
@@ -433,50 +446,63 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
-            let (node_name, role, ttl_secs, fleet_token, admin_req, admin_tok, local_source) =
-                match cfg_opt {
-                    Some(cfg) => {
-                        let role = if cfg.fleet.role == FleetRole::Standalone {
-                            FleetRole::Hub
-                        } else {
-                            cfg.fleet.role
-                        };
-                        let fleet_token = cfg.fleet.resolve_token();
-                        let (admin_req, admin_tok) = cfg.dashboard.resolved_admin_token();
-                        let ctrl = ControlClient::from_endpoint_str(&cfg.control_endpoint_str(&paths))?;
-                        let local = LocalSource::Control(StandaloneControlSource {
-                            client: ctrl,
-                            role,
-                            advertise_url: cfg.fleet.advertise_url.clone(),
-                        });
-                        (
-                            cfg.node.name,
-                            role,
-                            cfg.fleet.node_ttl_secs,
-                            fleet_token,
-                            admin_req,
-                            admin_tok,
-                            local,
-                        )
-                    }
-                    None => {
-                        let fleet_token = std::env::var("RUNNERKIT_FLEET_TOKEN")
-                            .ok()
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        (
-                            "runnerkit-hub".to_string(),
-                            FleetRole::Hub,
-                            15,
-                            fleet_token,
-                            false,
-                            None,
-                            LocalSource::None,
-                        )
-                    }
-                };
+            let (
+                node_name,
+                role,
+                ttl_secs,
+                fleet_token,
+                admin_req,
+                admin_tok,
+                auth_read,
+                local_source,
+            ) = match cfg_opt {
+                Some(cfg) => {
+                    let role = if cfg.fleet.role == FleetRole::Standalone {
+                        FleetRole::Hub
+                    } else {
+                        cfg.fleet.role
+                    };
+                    let fleet_token = cfg.fleet.resolve_token();
+                    let (admin_req, admin_tok) = cfg.dashboard.resolved_admin_token();
+                    let auth_read = cfg.dashboard.auth_read;
+                    let ctrl = ControlClient::from_endpoint_str(&cfg.control_endpoint_str(&paths))?;
+                    let local = LocalSource::Control(StandaloneControlSource {
+                        client: ctrl,
+                        role,
+                        advertise_url: cfg.fleet.advertise_url.clone(),
+                    });
+                    (
+                        cfg.node.name,
+                        role,
+                        cfg.fleet.node_ttl_secs,
+                        fleet_token,
+                        admin_req,
+                        admin_tok,
+                        auth_read,
+                        local,
+                    )
+                }
+                None => {
+                    let fleet_token = std::env::var("RUNNERKIT_FLEET_TOKEN")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    (
+                        "runnerkit-hub".to_string(),
+                        FleetRole::Hub,
+                        15,
+                        fleet_token,
+                        false,
+                        None,
+                        false,
+                        LocalSource::None,
+                    )
+                }
+            };
             let registry = FleetRegistry::new(node_name.clone(), role, ttl_secs);
-            let state = DashboardState::new(registry, local_source, fleet_token, admin_req, admin_tok);
+            let state =
+                DashboardState::new(registry, local_source, fleet_token, admin_req, admin_tok)
+                    .with_auth_read(auth_read);
             state.refresh_local_snapshot().await;
             if let Some(snap) = state.registry.find_node(&node_name, now_ms()) {
                 state.registry.set_local_node(snap.payload);
@@ -498,38 +524,50 @@ async fn main() -> Result<()> {
                 json,
             } => {
                 let paths = resolve_paths(home, config)?;
+                let cfg_opt = if paths.config_file.exists() {
+                    Some(RunnerKitConfig::load(&paths.config_file)?)
+                } else {
+                    None
+                };
                 let hub_url = if let Some(u) = hub.filter(|s| !s.trim().is_empty()) {
                     u
-                } else if paths.config_file.exists() {
-                    let cfg = RunnerKitConfig::load(&paths.config_file)?;
+                } else if let Some(cfg) = &cfg_opt {
                     cfg.fleet
                         .hub_url
+                        .clone()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| format!("http://{}", cfg.dashboard.listen_addr))
                 } else {
                     "http://127.0.0.1:9080".to_string()
                 };
                 let url = format!("{}/api/v1/nodes", hub_url.trim_end_matches('/'));
-                let nodes: Vec<FleetNodeSnapshot> = reqwest::Client::new()
-                    .get(&url)
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
+                let http = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(10))
+                    .build()?;
+                let mut req = http.get(&url);
+                if let Some(tok) = cfg_opt
+                    .as_ref()
+                    .and_then(|c| c.dashboard.resolved_admin_token().1)
+                {
+                    req = req.bearer_auth(tok);
+                }
+                let nodes: Vec<FleetNodeSnapshot> =
+                    req.send().await?.error_for_status()?.json().await?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&nodes)?);
                 } else {
                     println!(
-                        "{:<22} {:<8} {:<10} {:<14} {:<11} {:<16} {}",
-                        "NODE", "HEALTH", "ROLE", "PLATFORM", "VCPU", "MEMORY(MiB)", "POOLS"
+                        "{:<22} {:<8} {:<10} {:<14} {:<11} {:<16} POOLS",
+                        "NODE", "HEALTH", "ROLE", "PLATFORM", "VCPU", "MEMORY(MiB)"
                     );
                     for n in &nodes {
                         let pool_names: Vec<String> = n
                             .payload
                             .pools
                             .iter()
-                            .map(|p| format!("{}({}/{})", p.name, p.active_slots, p.max_concurrency))
+                            .map(|p| {
+                                format!("{}({}/{})", p.name, p.active_slots, p.max_concurrency)
+                            })
                             .collect();
                         println!(
                             "{:<22} {:<8} {:<10} {:<14} {:<11} {:<16} {}",
@@ -537,7 +575,10 @@ async fn main() -> Result<()> {
                             n.health.as_str(),
                             n.payload.role.as_str(),
                             format!("{}/{}", n.payload.host_os, n.payload.host_arch),
-                            format!("{}/{}", n.payload.budget.allocated_vcpus, n.payload.budget.max_vcpus),
+                            format!(
+                                "{}/{}",
+                                n.payload.budget.allocated_vcpus, n.payload.budget.max_vcpus
+                            ),
                             format!(
                                 "{}/{}",
                                 n.payload.budget.allocated_memory_mib,
@@ -591,8 +632,8 @@ async fn main() -> Result<()> {
                     st.cache.hit_rate * 100.0
                 );
                 println!(
-                    "{:<20} {:<8} {:<9} {:<9} {:<26} {}",
-                    "POOL", "OS", "SLOTS", "SPEC", "VOLUME", "LABELS"
+                    "{:<20} {:<8} {:<9} {:<9} {:<26} LABELS",
+                    "POOL", "OS", "SLOTS", "SPEC", "VOLUME"
                 );
                 for p in &st.pools {
                     println!(
@@ -620,8 +661,8 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&jobs)?);
             } else {
                 println!(
-                    "{:<12} {:<16} {:<12} {:<8} {:<10} {:<10} {}",
-                    "JOB_ID", "POOL", "STATE", "EXIT", "BOOT(ms)", "DUR(ms)", "REPO"
+                    "{:<12} {:<16} {:<12} {:<8} {:<10} {:<10} REPO",
+                    "JOB_ID", "POOL", "STATE", "EXIT", "BOOT(ms)", "DUR(ms)"
                 );
                 for j in &jobs {
                     let exit = j
@@ -767,6 +808,30 @@ async fn main() -> Result<()> {
                 println!("{}", service::status());
             }
         },
+        Commands::Doctor { home, config, json } => {
+            let paths = resolve_paths(home, config)?;
+            let report = doctor::run_doctor(&paths).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("RunnerKit Doctor (home={})", report.home);
+                for check in &report.checks {
+                    println!(
+                        "  [{:<4}] {:<8} {}",
+                        check.status.as_str().to_ascii_uppercase(),
+                        check.name,
+                        check.detail
+                    );
+                }
+                println!(
+                    "Overall: {}",
+                    if report.ok { "PASS" } else { "ISSUES FOUND" }
+                );
+            }
+            if !report.ok {
+                bail!("runnerkit doctor detected failing checks");
+            }
+        }
     }
     Ok(())
 }
@@ -778,10 +843,7 @@ fn offline_cache_status(paths: &RuntimePaths) -> Result<runnerkit::cache_server:
         db,
         paths.actions_cache_dir.clone(),
         cfg.node.local_actions_cache_max_gb,
-        format!(
-            "http://{}:17880",
-            cfg.node.cache_advertise_host
-        ),
+        format!("http://{}:17880", cfg.node.cache_advertise_host),
     )?;
     state.status()
 }

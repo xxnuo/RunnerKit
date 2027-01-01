@@ -165,7 +165,11 @@ async fn ok_create_container(State(st): State<MockOskit>, Json(body): Json<Value
         format!("hub-vm-{}", *n)
     };
     st.containers.lock().unwrap().insert(id.clone(), body);
-    (StatusCode::CREATED, Json(json!({ "Id": id, "Warnings": [] }))).into_response()
+    (
+        StatusCode::CREATED,
+        Json(json!({ "Id": id, "Warnings": [] })),
+    )
+        .into_response()
 }
 
 async fn ok_start_container(State(st): State<MockOskit>) -> Response {
@@ -252,7 +256,11 @@ async fn wk_wakeup(
     let jid = job.id;
     st.wakeups_received.lock().unwrap().push(job);
     st.wakeup_notify.notify_one();
-    (StatusCode::ACCEPTED, Json(json!({ "ok": true, "queued": jid }))).into_response()
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "ok": true, "queued": jid })),
+    )
+        .into_response()
 }
 
 async fn wk_logs_static(
@@ -279,9 +287,9 @@ async fn wk_logs_sse(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let items: Vec<Event> = vec![
-        Event::default()
-            .event("log")
-            .data(json!({ "offset": 24, "line": format!("remote-sse-1 job={job_id}\n") }).to_string()),
+        Event::default().event("log").data(
+            json!({ "offset": 24, "line": format!("remote-sse-1 job={job_id}\n") }).to_string(),
+        ),
         Event::default()
             .event("log")
             .data(json!({ "offset": 48, "line": "remote-sse-2 swift build ok\n" }).to_string()),
@@ -412,6 +420,7 @@ async fn fleet_hub_worker_auth_aggregation_sse_logs_and_cache_prune() {
             local_actions_cache_max_gb: 10,
             cache_listen_addr: "127.0.0.1:0".to_string(),
             cache_advertise_host: "127.0.0.1".to_string(),
+            cache_auth_token_env: None,
             control_addr: None,
         },
         github: GitHubConfig {
@@ -429,11 +438,13 @@ async fn fleet_hub_worker_auth_aggregation_sse_logs_and_cache_prune() {
             api_base_url: Some(format!("http://{gh_addr}")),
             webhook_listen_addr: Some("127.0.0.1:0".to_string()),
             webhook_secret_env: Some(wh_env.clone()),
+            runner_group_id: 1,
         },
         dashboard: DashboardConfig {
             enabled: true,
             listen_addr: "127.0.0.1:0".to_string(),
             auth_token_env: Some(admin_env.clone()),
+            auth_read: false,
         },
         fleet: FleetConfig {
             role: FleetRole::Hub,
@@ -487,15 +498,38 @@ async fn fleet_hub_worker_auth_aggregation_sse_logs_and_cache_prune() {
     let dash_base = format!("http://{}", addrs.dashboard_addr.expect("dashboard addr"));
     let cache_base = format!("http://{}", addrs.cache_addr);
     let wh_base = format!("http://{}", addrs.webhook_addr.expect("webhook addr"));
-    let http = Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
-    let sse_http = Client::builder().connect_timeout(Duration::from_secs(5)).build().unwrap();
+    let http = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let sse_http = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
 
     // Wait until Hub starts local job 9001 and keeps it alive via gate_tx.
-    wait_until(Duration::from_secs(5), || *mock_oskit.started.lock().unwrap()).await;
+    wait_until(Duration::from_secs(5), || {
+        *mock_oskit.started.lock().unwrap()
+    })
+    .await;
 
-    // 5. Verify HTML dashboard: Kiri dark tokens, Chinese text, zero CDN, zero Emoji.
+    // 5. Verify HTML dashboard: Kiri dark tokens, Chinese text, security headers, zero CDN, zero Emoji.
     let html_resp = http.get(format!("{dash_base}/")).send().await.unwrap();
     assert_eq!(html_resp.status(), 200);
+    assert_eq!(
+        html_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        html_resp
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
     assert!(html_resp
         .headers()
         .get(header::CONTENT_TYPE)
@@ -519,11 +553,23 @@ async fn fleet_hub_worker_auth_aggregation_sse_logs_and_cache_prune() {
         "/api/v1/events/stream",
         "/logs/stream",
     ] {
-        assert!(html.contains(expected), "dashboard HTML missing {expected:?}");
+        assert!(
+            html.contains(expected),
+            "dashboard HTML missing {expected:?}"
+        );
     }
-    assert!(!html.contains("https://cdn"), "dashboard must not reference external CDNs");
-    assert!(!html.contains("http://cdn"), "dashboard must not reference external CDNs");
-    assert!(!contains_emoji(&html), "dashboard HTML must not contain any emoji");
+    assert!(
+        !html.contains("https://cdn"),
+        "dashboard must not reference external CDNs"
+    );
+    assert!(
+        !html.contains("http://cdn"),
+        "dashboard must not reference external CDNs"
+    );
+    assert!(
+        !contains_emoji(&html),
+        "dashboard HTML must not contain any emoji"
+    );
 
     // 6. Verify Fleet heartbeat authentication: missing & forged tokens return 401.
     let worker_hb = NodeHeartbeatPayload {
@@ -552,13 +598,20 @@ async fn fleet_hub_worker_auth_aggregation_sse_logs_and_cache_prune() {
             platform: "macos".to_string(),
             oci_platform: "darwin/arm64".to_string(),
             image: "127.0.0.1:5000/oskit/rk-macos-arm64:latest".to_string(),
-            labels: vec!["self-hosted".into(), "macos".into(), "darwin".into(), "arm64".into()],
+            labels: vec![
+                "self-hosted".into(),
+                "macos".into(),
+                "darwin".into(),
+                "arm64".into(),
+            ],
             cpus: 4,
             memory_mib: 8192,
             active_slots: 1,
             max_concurrency: 2,
             toolchain_volume: "rk-toolchain-macos".to_string(),
             auto_warmup: true,
+            warmup_ready: true,
+            warmup_error: None,
         }],
         job_counts: JobCounts {
             total: 3,
@@ -709,13 +762,18 @@ async fn fleet_hub_worker_auth_aggregation_sse_logs_and_cache_prune() {
         s.contains("event: overview") && s.contains("mac-studio-arm64")
     })
     .await;
-    assert!(events_text.contains("event: overview"), "sse={events_text:?}");
+    assert!(
+        events_text.contains("event: overview"),
+        "sse={events_text:?}"
+    );
     assert!(events_text.contains("hub-linux-01"));
     assert!(events_text.contains("mac-studio-arm64"));
 
     // 10. Verify local live SSE log stream while job 9001 is STILL RUNNING.
     let local_sse_resp = sse_http
-        .get(format!("{dash_base}/api/v1/jobs/hub-linux-01/9001/logs/stream"))
+        .get(format!(
+            "{dash_base}/api/v1/jobs/hub-linux-01/9001/logs/stream"
+        ))
         .send()
         .await
         .unwrap();
@@ -743,7 +801,9 @@ async fn fleet_hub_worker_auth_aggregation_sse_logs_and_cache_prune() {
 
     // 11. Verify cross-node static & SSE log proxy from Hub -> Worker.
     let remote_static = http
-        .get(format!("{dash_base}/api/v1/jobs/mac-studio-arm64/7777/logs"))
+        .get(format!(
+            "{dash_base}/api/v1/jobs/mac-studio-arm64/7777/logs"
+        ))
         .send()
         .await
         .unwrap()
@@ -770,9 +830,23 @@ async fn fleet_hub_worker_auth_aggregation_sse_logs_and_cache_prune() {
     );
     assert!(remote_sse_text.contains("remote-sse-2 swift build ok"));
 
-    // 12. Verify POST /api/v1/cache/prune admin auth & real eviction.
+    // 12. Verify daemon L2 cache enforces JWT auth and POST /api/v1/cache/prune admin auth & real eviction.
+    let cache_jwt = addrs
+        .cache_token
+        .as_deref()
+        .expect("daemon mints cache JWT");
+    assert_eq!(
+        http.post(format!("{cache_base}/_apis/artifactcache/caches"))
+            .json(&json!({ "key": "cargo-prune-test", "version": "v1" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
     let cid: u64 = http
         .post(format!("{cache_base}/_apis/artifactcache/caches"))
+        .bearer_auth(cache_jwt)
         .json(&json!({ "key": "cargo-prune-test", "version": "v1" }))
         .send()
         .await
@@ -783,12 +857,14 @@ async fn fleet_hub_worker_auth_aggregation_sse_logs_and_cache_prune() {
         .as_u64()
         .unwrap();
     http.patch(format!("{cache_base}/_apis/artifactcache/caches/{cid}"))
+        .bearer_auth(cache_jwt)
         .header("Content-Range", "bytes 0-15/*")
         .body("0123456789abcdef")
         .send()
         .await
         .unwrap();
     http.post(format!("{cache_base}/_apis/artifactcache/caches/{cid}"))
+        .bearer_auth(cache_jwt)
         .json(&json!({ "size": 16 }))
         .send()
         .await

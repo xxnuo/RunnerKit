@@ -7,7 +7,9 @@ use axum::{Json, Router};
 use futures_util::stream;
 use oskit_client::{encode_mux_frame, StreamType};
 use runnerkit::budget::HostResources;
-use runnerkit::config::{GitHubConfig, NodeConfig, PoolConfig, PoolPlatform, RunnerKitConfig, RuntimePaths, ScopeMode};
+use runnerkit::config::{
+    GitHubConfig, NodeConfig, PoolConfig, PoolPlatform, RunnerKitConfig, RuntimePaths, ScopeMode,
+};
 use runnerkit::control::ControlClient;
 use runnerkit::github::GitHubClient;
 use runnerkit::scheduler::{run_daemon_with_hooks, BoundAddrs, RunOptions};
@@ -67,7 +69,10 @@ async fn gh_list_runs(State(st): State<MockGitHub>, headers: HeaderMap) -> Respo
     *st.runs_requests.lock().unwrap() += 1;
     let has_queued = !st.queued_jobs.lock().unwrap().is_empty();
     if !has_queued {
-        if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        if let Some(inm) = headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+        {
             if inm == "\"idle-etag-1\"" {
                 *st.etag_304_count.lock().unwrap() += 1;
                 return StatusCode::NOT_MODIFIED.into_response();
@@ -181,7 +186,10 @@ async fn ok_create_container(State(st): State<MockOskit>, Json(body): Json<Value
     };
     st.created_requests.lock().unwrap().push(body.clone());
     let labels = body["Labels"].clone();
-    let job_id = labels["io.runnerkit.job_id"].as_str().unwrap_or("").to_string();
+    let job_id = labels["io.runnerkit.job_id"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
     st.job_gate
         .lock()
         .unwrap()
@@ -196,7 +204,11 @@ async fn ok_create_container(State(st): State<MockOskit>, Json(body): Json<Value
             "State": "created",
         }),
     );
-    (StatusCode::CREATED, Json(json!({ "Id": id, "Warnings": [] }))).into_response()
+    (
+        StatusCode::CREATED,
+        Json(json!({ "Id": id, "Warnings": [] })),
+    )
+        .into_response()
 }
 
 async fn ok_start_container(State(st): State<MockOskit>, Path(id): Path<String>) -> Response {
@@ -273,7 +285,11 @@ async fn ok_wait_container(State(st): State<MockOskit>, Path(id): Path<String>) 
             .and_then(|v| v["Labels"]["io.runnerkit.job_id"].as_str())
             .unwrap_or("")
             .to_string();
-        st.job_gate.lock().unwrap().get(&jid).map(watch::Sender::subscribe)
+        st.job_gate
+            .lock()
+            .unwrap()
+            .get(&jid)
+            .map(watch::Sender::subscribe)
     };
     if let Some(mut rx) = gate_rx {
         while !*rx.borrow() {
@@ -364,6 +380,7 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
             local_actions_cache_max_gb: 10,
             cache_listen_addr: "127.0.0.1:0".to_string(),
             cache_advertise_host: "host.oskit.internal".to_string(),
+            cache_auth_token_env: None,
             control_addr: None,
         },
         github: GitHubConfig {
@@ -381,6 +398,7 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
             api_base_url: Some(format!("http://{gh_addr}")),
             webhook_listen_addr: None,
             webhook_secret_env: None,
+            runner_group_id: 1,
         },
         dashboard: Default::default(),
         fleet: Default::default(),
@@ -439,7 +457,11 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
         assert!(removed.contains(&"orphan-mine".to_string()));
         assert!(!removed.contains(&"foreign-node-vm".to_string()));
     }
-    assert!(mock_oskit.containers.lock().unwrap().contains_key("foreign-node-vm"));
+    assert!(mock_oskit
+        .containers
+        .lock()
+        .unwrap()
+        .contains_key("foreign-node-vm"));
     {
         let vols = mock_oskit.volumes_created.lock().unwrap();
         assert_eq!(vols.len(), 1);
@@ -510,9 +532,15 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
         ] {
             assert!(env.contains(&expected), "missing env {expected} in {env:?}");
         }
-        assert!(env.iter().any(|e| e.starts_with("ACTIONS_CACHE_URL=http://host.oskit.internal:")));
-        assert!(env.iter().any(|e| e.starts_with("ACTIONS_RESULTS_URL=http://host.oskit.internal:")));
-        assert!(env.iter().any(|e| e.starts_with("RUNNERKIT_CACHE_URL=http://host.oskit.internal:")));
+        assert!(env
+            .iter()
+            .any(|e| e.starts_with("ACTIONS_CACHE_URL=http://host.oskit.internal:")));
+        assert!(env
+            .iter()
+            .any(|e| e.starts_with("ACTIONS_RESULTS_URL=http://host.oskit.internal:")));
+        assert!(env
+            .iter()
+            .any(|e| e.starts_with("RUNNERKIT_CACHE_URL=http://host.oskit.internal:")));
         assert!(env.contains(&"ACTIONS_CACHE_SERVICE_V2=True"));
         assert!(env.contains(&"NODE_OPTIONS=--require /tmp/rk-cache-hook.cjs"));
         assert!(env.contains(&"ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/rk-job-started.sh"));
@@ -565,11 +593,18 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
         .unwrap()
         .unwrap();
     assert!(logs_101.contains("booted job 101"), "logs={logs_101:?}");
-    assert!(logs_101.contains("finished job cleanly"), "logs={logs_101:?}");
+    assert!(
+        logs_101.contains("finished job cleanly"),
+        "logs={logs_101:?}"
+    );
 
     // Confirm job 101 completed and job 102 is STILL blocked without calling generate-jitconfig.
     wait_until(Duration::from_secs(3), || {
-        mock_oskit.removed_ids.lock().unwrap().contains(&"vm-1".to_string())
+        mock_oskit
+            .removed_ids
+            .lock()
+            .unwrap()
+            .contains(&"vm-1".to_string())
     })
     .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -596,7 +631,11 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
     gate_102.send_replace(true);
 
     wait_until(Duration::from_secs(5), || {
-        mock_oskit.removed_ids.lock().unwrap().contains(&"vm-2".to_string())
+        mock_oskit
+            .removed_ids
+            .lock()
+            .unwrap()
+            .contains(&"vm-2".to_string())
     })
     .await;
 

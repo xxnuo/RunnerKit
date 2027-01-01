@@ -26,11 +26,11 @@ pub fn probe_host_resources() -> HostResources {
                 available_memory_mib: avail_kib / 1024,
             };
         }
-        return HostResources {
+        HostResources {
             total_cpus,
             total_memory_mib: 0,
             available_memory_mib: 0,
-        };
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -39,7 +39,12 @@ pub fn probe_host_resources() -> HostResources {
             .args(["-n", "hw.memsize"])
             .output()
             .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
             .map(|b| b / (1024 * 1024))
             .unwrap_or(0);
         let available_memory_mib = probe_macos_available_mib().unwrap_or(total_memory_mib / 2);
@@ -151,9 +156,21 @@ fn probe_macos_available_mib() -> Option<u64> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AcquireDenyReason {
-    PoolConcurrencyFull { pool: String, active: usize, max: usize },
-    NodeVcpuFull { requested: u32, allocated: u32, max: u32 },
-    NodeMemoryFull { requested_mib: u64, allocated_mib: u64, max_mib: u64 },
+    PoolConcurrencyFull {
+        pool: String,
+        active: usize,
+        max: usize,
+    },
+    NodeVcpuFull {
+        requested: u32,
+        allocated: u32,
+        max: u32,
+    },
+    NodeMemoryFull {
+        requested_mib: u64,
+        allocated_mib: u64,
+        max_mib: u64,
+    },
     HostMemoryLow {
         requested_mib: u64,
         available_mib: u64,
@@ -167,16 +184,28 @@ impl std::fmt::Display for AcquireDenyReason {
             Self::PoolConcurrencyFull { pool, active, max } => {
                 write!(f, "pool {pool} full ({active}/{max})")
             }
-            Self::NodeVcpuFull { requested, allocated, max } => {
+            Self::NodeVcpuFull {
+                requested,
+                allocated,
+                max,
+            } => {
                 write!(f, "node vCPU budget full ({allocated}+{requested} > {max})")
             }
-            Self::NodeMemoryFull { requested_mib, allocated_mib, max_mib } => {
+            Self::NodeMemoryFull {
+                requested_mib,
+                allocated_mib,
+                max_mib,
+            } => {
                 write!(
                     f,
                     "node memory budget full ({allocated_mib}+{requested_mib} MiB > {max_mib} MiB)"
                 )
             }
-            Self::HostMemoryLow { requested_mib, available_mib, reserve_mib } => {
+            Self::HostMemoryLow {
+                requested_mib,
+                available_mib,
+                reserve_mib,
+            } => {
                 write!(
                     f,
                     "host available memory low ({available_mib} MiB < {requested_mib}+{reserve_mib} MiB)"
@@ -237,7 +266,7 @@ impl ResourceBudget {
 
     pub fn try_acquire(&self, pool: &PoolConfig) -> Result<BudgetLease, AcquireDenyReason> {
         let host = (self.probe)();
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         let active = *guard.pool_active.get(&pool.name).unwrap_or(&0);
         if active >= pool.max_concurrency {
@@ -291,7 +320,7 @@ impl ResourceBudget {
 
     pub fn snapshot(&self) -> BudgetSnapshot {
         let host = (self.probe)();
-        let guard = self.inner.lock().unwrap();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         BudgetSnapshot {
             max_vcpus: guard.max_vcpus,
             allocated_vcpus: guard.allocated_vcpus,
@@ -327,7 +356,7 @@ impl Drop for BudgetLease {
         }
         self.released = true;
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.allocated_vcpus = guard.allocated_vcpus.saturating_sub(self.cpus);
             guard.allocated_memory_mib = guard.allocated_memory_mib.saturating_sub(self.memory_mib);
             if let Some(count) = guard.pool_active.get_mut(&self.pool_name) {
@@ -375,6 +404,7 @@ mod tests {
             local_actions_cache_max_gb: 10,
             cache_listen_addr: "127.0.0.1:0".into(),
             cache_advertise_host: "host.oskit.internal".into(),
+            cache_auth_token_env: None,
             control_addr: None,
         };
         let avail = Arc::new(Mutex::new(6000u64));

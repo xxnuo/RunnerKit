@@ -232,14 +232,20 @@ async fn v2_twirp_json_blocklist_and_protobuf_wire_roundtrip() {
 
     // Upload block 2 before block 1.
     let r2 = http
-        .put(format!("{upload_url}?comp=block&blockid={}", url_encode_b64(&b2)))
+        .put(format!(
+            "{upload_url}?comp=block&blockid={}",
+            url_encode_b64(&b2)
+        ))
         .body("WORLD!")
         .send()
         .await
         .unwrap();
     assert_eq!(r2.status(), 201);
     let r1 = http
-        .put(format!("{upload_url}?comp=block&blockid={}", url_encode_b64(&b1)))
+        .put(format!(
+            "{upload_url}?comp=block&blockid={}",
+            url_encode_b64(&b1)
+        ))
         .body("HELLO ")
         .send()
         .await
@@ -294,7 +300,14 @@ async fn v2_twirp_json_blocklist_and_protobuf_wire_roundtrip() {
     assert_eq!(dl["ok"], true);
     assert_eq!(dl["matched_key"], "node-pnpm-linux-x64-1");
     let dl_url = dl["signed_download_url"].as_str().unwrap();
-    let payload = http.get(dl_url).send().await.unwrap().bytes().await.unwrap();
+    let payload = http
+        .get(dl_url)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
     assert_eq!(payload.as_ref(), b"HELLO WORLD!");
 
     // --- Protobuf wire format + direct PUT ---
@@ -358,12 +371,21 @@ async fn v2_twirp_json_blocklist_and_protobuf_wire_roundtrip() {
         .await
         .unwrap();
     let pb_dl_url = extract_pb_string(&get_bytes, 2).expect("signed_download_url in proto");
-    let pb_data = http.get(pb_dl_url).send().await.unwrap().bytes().await.unwrap();
+    let pb_data = http
+        .get(pb_dl_url)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
     assert_eq!(pb_data.as_ref(), b"PROTO-DATA");
 }
 
 fn url_encode_b64(s: &str) -> String {
-    s.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D")
+    s.replace('+', "%2B")
+        .replace('/', "%2F")
+        .replace('=', "%3D")
 }
 
 fn pb_varint(out: &mut Vec<u8>, mut v: u64) {

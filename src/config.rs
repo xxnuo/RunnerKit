@@ -45,6 +45,10 @@ pub struct DashboardConfig {
     pub listen_addr: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token_env: Option<String>,
+    /// When true (and `auth_token_env` is configured), read-only API endpoints
+    /// (`/api/v1/overview`, `/api/v1/nodes`, `/api/v1/jobs`, logs, SSE) also require authentication.
+    #[serde(default)]
+    pub auth_read: bool,
 }
 
 fn default_dashboard_listen_addr() -> String {
@@ -57,6 +61,7 @@ impl Default for DashboardConfig {
             enabled: false,
             listen_addr: default_dashboard_listen_addr(),
             auth_token_env: None,
+            auth_read: false,
         }
     }
 }
@@ -178,11 +183,7 @@ impl PoolPlatform {
 
     pub fn infer(image: &str, labels: &[String]) -> Self {
         let lower_img = image.to_ascii_lowercase();
-        let has_label = |needle: &str| {
-            labels
-                .iter()
-                .any(|l| l.trim().eq_ignore_ascii_case(needle))
-        };
+        let has_label = |needle: &str| labels.iter().any(|l| l.trim().eq_ignore_ascii_case(needle));
         if has_label("windows") || lower_img.contains("windows") || lower_img.contains("win-") {
             Self::Windows
         } else if has_label("macos")
@@ -253,8 +254,26 @@ pub struct NodeConfig {
     pub cache_listen_addr: String,
     #[serde(default = "default_cache_advertise_host")]
     pub cache_advertise_host: String,
+    /// Optional env var holding a shared HMAC secret for L2 actions/cache JWT/SAS authentication.
+    /// When omitted, the daemon generates a fresh per-process random secret automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_auth_token_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_addr: Option<String>,
+}
+
+impl NodeConfig {
+    pub fn resolve_cache_auth_secret(&self) -> Option<String> {
+        let env_name = self
+            .cache_auth_token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        std::env::var(env_name)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
 }
 
 fn default_max_vcpus() -> u32 {
@@ -294,6 +313,7 @@ impl Default for NodeConfig {
             local_actions_cache_max_gb: default_cache_max_gb(),
             cache_listen_addr: default_cache_listen_addr(),
             cache_advertise_host: default_cache_advertise_host(),
+            cache_auth_token_env: None,
             control_addr: None,
         }
     }
@@ -350,6 +370,12 @@ pub struct GitHubConfig {
     pub webhook_listen_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_secret_env: Option<String>,
+    #[serde(default = "default_runner_group_id")]
+    pub runner_group_id: u64,
+}
+
+fn default_runner_group_id() -> u64 {
+    1
 }
 
 fn default_recent_repos() -> usize {
@@ -385,6 +411,7 @@ impl Default for GitHubConfig {
             api_base_url: None,
             webhook_listen_addr: None,
             webhook_secret_env: Some("RUNNERKIT_WEBHOOK_SECRET".to_string()),
+            runner_group_id: default_runner_group_id(),
         }
     }
 }
@@ -535,6 +562,9 @@ impl RunnerKitConfig {
         if self.github.poll_concurrency == 0 {
             self.github.poll_concurrency = default_poll_concurrency();
         }
+        if self.github.runner_group_id == 0 {
+            self.github.runner_group_id = default_runner_group_id();
+        }
         if self.dashboard.listen_addr.trim().is_empty() {
             self.dashboard.listen_addr = default_dashboard_listen_addr();
         }
@@ -562,8 +592,18 @@ impl RunnerKitConfig {
         if self.node.max_memory_mib < 64 {
             bail!("node.max_memory_mib must be >= 64");
         }
+        if self.node.reserve_memory_mib >= self.node.max_memory_mib {
+            bail!(
+                "node.reserve_memory_mib ({}) must be less than node.max_memory_mib ({})",
+                self.node.reserve_memory_mib,
+                self.node.max_memory_mib
+            );
+        }
         if self.node.local_actions_cache_max_gb == 0 {
             bail!("node.local_actions_cache_max_gb must be >= 1");
+        }
+        if self.github.runner_group_id == 0 {
+            bail!("github.runner_group_id must be >= 1");
         }
         if self.github.scope == ScopeMode::Org
             && self
@@ -605,8 +645,8 @@ impl RunnerKitConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if !adv_url.starts_with("http://") && !adv_url.starts_with("https://") {
-                bail!("fleet.advertise_url must start with http:// or https://");
+            if let Err(reason) = crate::fleet::validate_advertise_url(adv_url) {
+                bail!("invalid fleet.advertise_url: {reason}");
             }
         }
         if self.fleet.heartbeat_interval_secs == 0 {
@@ -618,6 +658,22 @@ impl RunnerKitConfig {
         let mut seen_pools = HashSet::new();
         for pool in &self.pools {
             pool.validate()?;
+            if pool.cpus > self.node.max_vcpus {
+                bail!(
+                    "pool {:?}: cpus ({}) exceeds node.max_vcpus ({})",
+                    pool.name,
+                    pool.cpus,
+                    self.node.max_vcpus
+                );
+            }
+            if pool.memory_mib > self.node.max_memory_mib {
+                bail!(
+                    "pool {:?}: memory_mib ({}) exceeds node.max_memory_mib ({})",
+                    pool.name,
+                    pool.memory_mib,
+                    self.node.max_memory_mib
+                );
+            }
             if !seen_pools.insert(pool.name.to_ascii_lowercase()) {
                 bail!("duplicate pool name {:?}", pool.name);
             }
@@ -641,8 +697,8 @@ impl RunnerKitConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut text = toml::to_string_pretty(self)
-            .context("failed to serialize RunnerKit config to TOML")?;
+        let mut text =
+            toml::to_string_pretty(self).context("failed to serialize RunnerKit config to TOML")?;
         if !text.ends_with('\n') {
             text.push('\n');
         }
@@ -657,8 +713,10 @@ impl RunnerKitConfig {
     }
 
     pub fn default_template() -> Self {
+        let node = NodeConfig::default();
+        let default_cpus = node.max_vcpus.clamp(1, 4);
         Self {
-            node: NodeConfig::default(),
+            node,
             github: GitHubConfig::default(),
             dashboard: DashboardConfig::default(),
             fleet: FleetConfig::default(),
@@ -667,7 +725,7 @@ impl RunnerKitConfig {
                 platform: Some(PoolPlatform::Linux),
                 image: "127.0.0.1:5000/oskit/rk-linux-amd64:latest".to_string(),
                 labels: vec!["self-hosted".into(), "linux".into(), "x64".into()],
-                cpus: 4,
+                cpus: default_cpus,
                 memory_mib: 6144,
                 disk_gb: None,
                 max_concurrency: 2,
@@ -864,7 +922,10 @@ toolchain_volume = "rk-toolchain-win-amd64"
             format!("linux/{}", crate::fleet::host_arch_name())
         );
         assert_eq!(cfg.pools[1].resolved_platform(), PoolPlatform::Windows);
-        assert_eq!(cfg.pools[1].resolved_platform().cache_mount_target(), r"C:\cache");
+        assert_eq!(
+            cfg.pools[1].resolved_platform().cache_mount_target(),
+            r"C:\cache"
+        );
         assert_eq!(cfg.pools[1].toolchain_size_gb, 64);
     }
 
@@ -916,9 +977,44 @@ role = "worker"
         let paths = RuntimePaths::from_home(Path::new("/tmp/rk-test"), None);
         let mut cfg = RunnerKitConfig::default_template();
         cfg.node.control_addr = Some("npipe:////./pipe/runnerkit".to_string());
-        assert_eq!(cfg.control_endpoint_str(&paths), "npipe:////./pipe/runnerkit");
+        assert_eq!(
+            cfg.control_endpoint_str(&paths),
+            "npipe:////./pipe/runnerkit"
+        );
 
         cfg.node.control_addr = Some(r"\\.\pipe\runnerkit".to_string());
-        assert_eq!(cfg.control_endpoint_str(&paths), "npipe:////./pipe/runnerkit");
+        assert_eq!(
+            cfg.control_endpoint_str(&paths),
+            "npipe:////./pipe/runnerkit"
+        );
+    }
+
+    #[test]
+    fn validates_budget_bounds_and_ssrf_advertise_url() {
+        let mut cfg = RunnerKitConfig::default_template();
+        cfg.node.max_vcpus = 4;
+        cfg.node.max_memory_mib = 4096;
+        cfg.node.reserve_memory_mib = 4096;
+        cfg.pools[0].cpus = 2;
+        cfg.pools[0].memory_mib = 2048;
+        assert!(cfg.validate().is_err(), "reserve >= max_memory must fail");
+
+        cfg.node.reserve_memory_mib = 512;
+        cfg.pools[0].cpus = 8;
+        assert!(cfg.validate().is_err(), "pool cpus > max_vcpus must fail");
+
+        cfg.pools[0].cpus = 2;
+        cfg.pools[0].memory_mib = 8192;
+        assert!(
+            cfg.validate().is_err(),
+            "pool memory_mib > max_memory_mib must fail"
+        );
+
+        cfg.pools[0].memory_mib = 2048;
+        cfg.fleet.advertise_url = Some("http://169.254.169.254/latest".into());
+        assert!(cfg.validate().is_err(), "IMDS advertise_url must fail");
+
+        cfg.fleet.advertise_url = Some("http://127.0.0.1:9080".into());
+        cfg.validate().unwrap();
     }
 }

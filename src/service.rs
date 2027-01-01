@@ -55,7 +55,10 @@ pub fn start() -> Result<()> {
     {
         let plist = launchd_plist_path()?;
         let uid = current_uid();
-        let _ = run_cmd("launchctl", &["bootout", &format!("gui/{uid}/{LAUNCHD_LABEL}")]);
+        let _ = run_cmd(
+            "launchctl",
+            &["bootout", &format!("gui/{uid}/{LAUNCHD_LABEL}")],
+        );
         run_cmd(
             "launchctl",
             &["bootstrap", &format!("gui/{uid}"), &plist.to_string_lossy()],
@@ -86,7 +89,10 @@ pub fn stop() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         let uid = current_uid();
-        run_cmd("launchctl", &["bootout", &format!("gui/{uid}/{LAUNCHD_LABEL}")])
+        run_cmd(
+            "launchctl",
+            &["bootout", &format!("gui/{uid}/{LAUNCHD_LABEL}")],
+        )
     }
     #[cfg(target_os = "windows")]
     {
@@ -116,7 +122,10 @@ pub fn uninstall(paths: &RuntimePaths) -> Result<()> {
     {
         let _ = paths;
         let uid = current_uid();
-        let _ = run_cmd("launchctl", &["bootout", &format!("gui/{uid}/{LAUNCHD_LABEL}")]);
+        let _ = run_cmd(
+            "launchctl",
+            &["bootout", &format!("gui/{uid}/{LAUNCHD_LABEL}")],
+        );
         if let Ok(plist) = launchd_plist_path() {
             let _ = std::fs::remove_file(plist);
         }
@@ -204,60 +213,71 @@ fn systemd_unit_path() -> Result<PathBuf> {
         .join(SYSTEMD_UNIT))
 }
 
-#[cfg(target_os = "linux")]
-fn install_systemd(bin_path: &Path, paths: &RuntimePaths) -> Result<()> {
-    let unit_path = systemd_unit_path()?;
-    if let Some(parent) = unit_path.parent() {
-        std::fs::create_dir_all(parent)?;
+pub fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
     }
-    let content = format!(
+    out
+}
+
+pub fn systemd_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn render_systemd_unit(bin_path: &Path, paths: &RuntimePaths) -> String {
+    let home_s = paths.home.display().to_string();
+    let bin_s = bin_path.display().to_string();
+    let cfg_s = paths.config_file.display().to_string();
+    let log_s = paths.daemon_log.display().to_string();
+    let env_file_s = paths.home.join("env").display().to_string();
+    format!(
         "[Unit]\n\
 Description=RunnerKit v2 Unified Daemon (OSKit Multi-Pool & L2 Actions Cache)\n\
 After=network-online.target oskitd.service\n\
 \n\
 [Service]\n\
 Type=simple\n\
-Environment=RUNNERKIT_HOME={}\n\
-ExecStart={} daemon --config {}\n\
+Environment={env_home}\n\
+EnvironmentFile=-{env_file}\n\
+ExecStart={bin} daemon --config {cfg}\n\
 Restart=always\n\
 RestartSec=3\n\
-StandardOutput=append:{}\n\
-StandardError=append:{}\n\
+TimeoutStopSec=60\n\
+LimitNOFILE=65536\n\
+StandardOutput=append:{log}\n\
+StandardError=append:{log}\n\
 \n\
 [Install]\n\
 WantedBy=default.target\n",
-        paths.home.display(),
-        bin_path.display(),
-        paths.config_file.display(),
-        paths.daemon_log.display(),
-        paths.daemon_log.display()
-    );
-    std::fs::write(&unit_path, content)?;
-    run_cmd("systemctl", &["--user", "daemon-reload"])?;
-    run_cmd("systemctl", &["--user", "enable", "--now", SYSTEMD_UNIT])
+        env_home = systemd_quote(&format!("RUNNERKIT_HOME={home_s}")),
+        env_file = env_file_s,
+        bin = systemd_quote(&bin_s),
+        cfg = systemd_quote(&cfg_s),
+        log = log_s,
+    )
 }
 
-#[cfg(target_os = "macos")]
-fn launchd_plist_path() -> Result<PathBuf> {
-    let home = dirs::home_dir().context("cannot determine home directory")?;
-    Ok(home
-        .join("Library")
-        .join("LaunchAgents")
-        .join(format!("{LAUNCHD_LABEL}.plist")))
-}
-
-#[cfg(target_os = "macos")]
-fn install_launchd(bin_path: &Path, paths: &RuntimePaths) -> Result<()> {
-    let plist_path = launchd_plist_path()?;
-    if let Some(parent) = plist_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let user_home = dirs::home_dir().unwrap_or_default();
-    let path_env = format!(
-        "{}/.oskit/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-        user_home.display()
-    );
-    let content = format!(
+pub fn render_launchd_plist(bin_path: &Path, paths: &RuntimePaths, path_env: &str) -> String {
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -284,6 +304,8 @@ fn install_launchd(bin_path: &Path, paths: &RuntimePaths) -> Result<()> {
   <true/>
   <key>ThrottleInterval</key>
   <integer>3</integer>
+  <key>ExitTimeOut</key>
+  <integer>60</integer>
   <key>StandardOutPath</key>
   <string>{log}</string>
   <key>StandardErrorPath</key>
@@ -291,13 +313,48 @@ fn install_launchd(bin_path: &Path, paths: &RuntimePaths) -> Result<()> {
 </dict>
 </plist>
 "#,
-        label = LAUNCHD_LABEL,
-        home = paths.home.display(),
-        path_env = path_env,
-        bin = bin_path.display(),
-        config = paths.config_file.display(),
-        log = paths.daemon_log.display()
+        label = xml_escape("com.runnerkit.daemon"),
+        home = xml_escape(&paths.home.display().to_string()),
+        path_env = xml_escape(path_env),
+        bin = xml_escape(&bin_path.display().to_string()),
+        config = xml_escape(&paths.config_file.display().to_string()),
+        log = xml_escape(&paths.daemon_log.display().to_string()),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn install_systemd(bin_path: &Path, paths: &RuntimePaths) -> Result<()> {
+    let unit_path = systemd_unit_path()?;
+    if let Some(parent) = unit_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let content = render_systemd_unit(bin_path, paths);
+    std::fs::write(&unit_path, content)?;
+    run_cmd("systemctl", &["--user", "daemon-reload"])?;
+    run_cmd("systemctl", &["--user", "enable", "--now", SYSTEMD_UNIT])
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_plist_path() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("cannot determine home directory")?;
+    Ok(home
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{LAUNCHD_LABEL}.plist")))
+}
+
+#[cfg(target_os = "macos")]
+fn install_launchd(bin_path: &Path, paths: &RuntimePaths) -> Result<()> {
+    let plist_path = launchd_plist_path()?;
+    if let Some(parent) = plist_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let user_home = dirs::home_dir().unwrap_or_default();
+    let path_env = format!(
+        "{}/.oskit/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        user_home.display()
     );
+    let content = render_launchd_plist(bin_path, paths, &path_env);
     std::fs::write(&plist_path, content)?;
     start()
 }
@@ -350,4 +407,33 @@ fn run_cmd(prog: &str, args: &[&str]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn systemd_unit_quotes_paths_and_sets_stop_timeout() {
+        let home = PathBuf::from("/opt/my runner/home");
+        let paths = RuntimePaths::from_home(&home, None);
+        let bin = PathBuf::from("/opt/my runner/bin/runnerkit");
+        let unit = render_systemd_unit(&bin, &paths);
+        assert!(unit.contains("ExecStart=\"/opt/my runner/bin/runnerkit\" daemon --config \"/opt/my runner/home/config.toml\""));
+        assert!(unit.contains("TimeoutStopSec=60"));
+        assert!(unit.contains("LimitNOFILE=65536"));
+        assert!(unit.contains("EnvironmentFile=-/opt/my runner/home/env"));
+    }
+
+    #[test]
+    fn launchd_plist_xml_escapes_special_characters() {
+        let home = PathBuf::from("/Users/a&b/<rk>");
+        let paths = RuntimePaths::from_home(&home, None);
+        let bin = PathBuf::from("/Users/a&b/bin/runnerkit");
+        let plist = render_launchd_plist(&bin, &paths, "/usr/bin:/bin");
+        assert!(plist.contains("/Users/a&amp;b/&lt;rk&gt;"));
+        assert!(plist.contains("<key>ExitTimeOut</key>"));
+        assert!(!plist.contains("<rk>"));
+    }
 }

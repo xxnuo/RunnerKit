@@ -3,34 +3,40 @@ use crate::cache_server::{CachePruneResult, CacheServerState};
 use crate::config::{FleetRole, PoolConfig, RuntimePaths};
 use crate::control::{ControlClient, PruneRequest};
 use crate::fleet::{
-    host_arch_name, host_os_name, FleetPoolSnapshot, FleetRegistry, HeartbeatResponse,
-    NodeHeartbeatPayload, MAX_HEARTBEAT_RECENT_JOBS,
+    host_arch_name, host_os_name, validate_advertise_url, ClusterJobEntry, FleetPoolSnapshot,
+    FleetRegistry, HeartbeatResponse, NodeHeartbeatPayload, MAX_HEARTBEAT_RECENT_JOBS,
 };
 use crate::github::QueuedJob;
-use crate::oskit_runner::LogHub;
+use crate::oskit_runner::{LogHub, PoolWarmupState, MAX_LOG_LINE_BYTES};
 use crate::statedb::{now_ms, StateDb};
 use crate::webhook::constant_time_eq;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::stream::{self, Stream};
+use futures_util::stream;
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
+use std::io::SeekFrom;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 const DASHBOARD_HTML: &str = include_str!("ui/dashboard.html");
 const GIB: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_LOG_TAIL_BYTES: u64 = 512 * 1024;
+pub const MAX_LOG_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct LocalNodeSource {
@@ -39,6 +45,7 @@ pub struct LocalNodeSource {
     pub started_at: Instant,
     pub advertise_url: Option<String>,
     pub pools: Arc<Vec<PoolConfig>>,
+    pub warmup_states: Arc<Mutex<HashMap<String, PoolWarmupState>>>,
     pub budget: ResourceBudget,
     pub db: StateDb,
     pub cache: CacheServerState,
@@ -54,12 +61,23 @@ impl LocalNodeSource {
         let job_counts = self.db.job_counts().ok()?;
         let recent_jobs = self.db.list_jobs(MAX_HEARTBEAT_RECENT_JOBS).ok()?;
         let cache = self.cache.status().ok()?;
+        let warmups = self
+            .warmup_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let pools = self
             .pools
             .iter()
             .map(|p| {
                 let active = *budget.pool_active.get(&p.name).unwrap_or(&0);
-                FleetPoolSnapshot::from_pool(p, active)
+                let ws = warmups.get(&p.name);
+                FleetPoolSnapshot::from_pool_with_warmup(
+                    p,
+                    active,
+                    ws.map(|w| w.ready).unwrap_or(false),
+                    ws.and_then(|w| w.last_error.clone()),
+                )
             })
             .collect();
         Some(NodeHeartbeatPayload {
@@ -113,7 +131,9 @@ impl StandaloneControlSource {
                     active_slots: p.active_slots,
                     max_concurrency: p.max_concurrency,
                     toolchain_volume: p.toolchain_volume,
-                    auto_warmup: false,
+                    auto_warmup: p.auto_warmup,
+                    warmup_ready: p.warmup_ready,
+                    warmup_error: p.warmup_error,
                 }
             })
             .collect();
@@ -137,7 +157,7 @@ impl StandaloneControlSource {
 
 #[derive(Clone)]
 pub enum LocalSource {
-    InProcess(LocalNodeSource),
+    InProcess(Box<LocalNodeSource>),
     Control(StandaloneControlSource),
     None,
 }
@@ -149,8 +169,11 @@ pub struct DashboardState {
     pub fleet_token: Option<String>,
     pub admin_token_required: bool,
     pub admin_token: Option<String>,
+    pub auth_read: bool,
     pub http_client: Client,
     pub stream_client: Client,
+    overview_tx: Arc<watch::Sender<Arc<String>>>,
+    broadcaster_started: Arc<AtomicBool>,
 }
 
 impl DashboardState {
@@ -163,12 +186,16 @@ impl DashboardState {
     ) -> Self {
         let http_client = Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
         let stream_client = Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
+        let initial_json = serde_json::to_string(&registry.overview(now_ms())).unwrap_or_default();
+        let (overview_tx, _) = watch::channel(Arc::new(initial_json));
         Self {
             registry,
             local,
@@ -179,9 +206,17 @@ impl DashboardState {
             admin_token: admin_token
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            auth_read: false,
             http_client,
             stream_client,
+            overview_tx: Arc::new(overview_tx),
+            broadcaster_started: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_auth_read(mut self, auth_read: bool) -> Self {
+        self.auth_read = auth_read;
+        self
     }
 
     pub async fn refresh_local_snapshot(&self) {
@@ -200,6 +235,49 @@ impl DashboardState {
         }
     }
 
+    fn ensure_overview_broadcaster(&self) {
+        if self
+            .broadcaster_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut rx = state.registry.subscribe_events();
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if state.overview_tx.receiver_count() == 0 {
+                            continue;
+                        }
+                        state.refresh_local_snapshot().await;
+                        let data = serde_json::to_string(&state.registry.overview(now_ms()))
+                            .unwrap_or_default();
+                        let _ = state.overview_tx.send(Arc::new(data));
+                    }
+                    res = rx.recv() => {
+                        match res {
+                            Ok(()) => {
+                                if state.overview_tx.receiver_count() == 0 {
+                                    continue;
+                                }
+                                let data = serde_json::to_string(&state.registry.overview(now_ms()))
+                                    .unwrap_or_default();
+                                let _ = state.overview_tx.send(Arc::new(data));
+                            }
+                            Err(RecvError::Lagged(_)) => continue,
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     fn verify_fleet_auth(&self, headers: &HeaderMap) -> bool {
         let Some(expected) = self.fleet_token.as_deref() else {
             return false;
@@ -215,6 +293,22 @@ impl DashboardState {
             return false;
         };
         check_token_header(headers, expected)
+    }
+
+    fn verify_read_auth(&self, headers: &HeaderMap, query_token: Option<&str>) -> bool {
+        if !self.auth_read || !self.admin_token_required {
+            return true;
+        }
+        let Some(expected) = self.admin_token.as_deref() else {
+            return false;
+        };
+        if check_token_header(headers, expected) {
+            return true;
+        }
+        if let Some(tok) = query_token.map(str::trim).filter(|s| !s.is_empty()) {
+            return constant_time_eq(tok.as_bytes(), expected.as_bytes());
+        }
+        false
     }
 
     fn is_local_node_name(&self, node: &str) -> bool {
@@ -235,6 +329,24 @@ impl SilentUpsertExt for FleetRegistry {
         // Keep silent refresh to avoid SSE feedback loops when polling snapshot on tick.
         self.upsert_local_if_quiet(payload, is_local, ts_ms);
     }
+}
+
+async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
 }
 
 pub fn dashboard_router(state: DashboardState) -> Router {
@@ -260,6 +372,7 @@ pub fn dashboard_router(state: DashboardState) -> Router {
             "/api/v1/local/jobs/{job_id}/logs/stream",
             get(handle_local_logs_stream),
         )
+        .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
 
@@ -287,12 +400,53 @@ pub fn check_token_header(headers: &HeaderMap, expected: &str) -> bool {
     }
 }
 
+/// Rejects cross-origin browser mutation requests when an `Origin` header is present
+/// and its authority does not match the request `Host` header.
+pub fn verify_same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin_raw) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    let Some(host_raw) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let origin_authority = origin_raw
+        .strip_prefix("http://")
+        .or_else(|| origin_raw.strip_prefix("https://"))
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("");
+    origin_authority.eq_ignore_ascii_case(host_raw)
+}
+
 fn unauthorized(msg: &str) -> Response {
     (
         StatusCode::UNAUTHORIZED,
         Json(json!({ "ok": false, "error": msg })),
     )
         .into_response()
+}
+
+fn forbidden(msg: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "ok": false, "error": msg })),
+    )
+        .into_response()
+}
+
+#[derive(Default, Deserialize)]
+struct AuthQuery {
+    #[serde(default)]
+    token: Option<String>,
 }
 
 async fn handle_index() -> Response {
@@ -302,10 +456,8 @@ async fn handle_index() -> Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-cache"),
-    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     resp
 }
 
@@ -322,13 +474,27 @@ async fn handle_health(State(state): State<DashboardState>) -> Response {
         .into_response()
 }
 
-async fn handle_overview(State(state): State<DashboardState>) -> Response {
+async fn handle_overview(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Query(auth): Query<AuthQuery>,
+) -> Response {
+    if !state.verify_read_auth(&headers, auth.token.as_deref()) {
+        return unauthorized("missing or invalid dashboard token");
+    }
     state.refresh_local_snapshot().await;
     let overview = state.registry.overview(now_ms());
     (StatusCode::OK, Json(overview)).into_response()
 }
 
-async fn handle_nodes(State(state): State<DashboardState>) -> Response {
+async fn handle_nodes(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Query(auth): Query<AuthQuery>,
+) -> Response {
+    if !state.verify_read_auth(&headers, auth.token.as_deref()) {
+        return unauthorized("missing or invalid dashboard token");
+    }
     state.refresh_local_snapshot().await;
     let nodes = state.registry.nodes(now_ms());
     (StatusCode::OK, Json(nodes)).into_response()
@@ -342,22 +508,84 @@ struct JobsQuery {
     node: Option<String>,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
 }
 
 fn default_jobs_limit() -> usize {
     100
 }
 
-async fn handle_jobs(State(state): State<DashboardState>, Query(q): Query<JobsQuery>) -> Response {
+async fn handle_jobs(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Query(q): Query<JobsQuery>,
+) -> Response {
+    if !state.verify_read_auth(&headers, q.token.as_deref()) {
+        return unauthorized("missing or invalid dashboard token");
+    }
     state.refresh_local_snapshot().await;
     let limit = q.limit.clamp(1, 500);
+
+    // If querying local node (or all nodes) with limit > heartbeat cap, read directly from StateDb
+    // so single-node history isn't truncated to MAX_HEARTBEAT_RECENT_JOBS (50).
+    if let LocalSource::InProcess(src) = &state.local {
+        let node_filter = q
+            .node
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let status_filter = q
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+
+        let include_local = node_filter
+            .map(|nf| nf.eq_ignore_ascii_case(&src.node_name))
+            .unwrap_or(true);
+        if include_local && limit > MAX_HEARTBEAT_RECENT_JOBS {
+            let mut merged: Vec<ClusterJobEntry> = state
+                .registry
+                .jobs(limit, q.node.as_deref(), q.status.as_deref())
+                .into_iter()
+                .filter(|j| !j.is_local)
+                .collect();
+            if let Ok(local_jobs) = src.db.list_jobs(limit) {
+                for rec in &local_jobs {
+                    let entry = ClusterJobEntry::from_record(&src.node_name, true, rec);
+                    if let Some(sf) = status_filter {
+                        if !entry.status.eq_ignore_ascii_case(sf) {
+                            continue;
+                        }
+                    }
+                    merged.push(entry);
+                }
+            }
+            merged.sort_by(|a, b| {
+                b.discovered_at_ms
+                    .cmp(&a.discovered_at_ms)
+                    .then_with(|| b.job_id.cmp(&a.job_id))
+            });
+            merged.truncate(limit);
+            return (StatusCode::OK, Json(merged)).into_response();
+        }
+    }
+
     let jobs = state
         .registry
         .jobs(limit, q.node.as_deref(), q.status.as_deref());
     (StatusCode::OK, Json(jobs)).into_response()
 }
 
-async fn handle_cache(State(state): State<DashboardState>) -> Response {
+async fn handle_cache(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Query(auth): Query<AuthQuery>,
+) -> Response {
+    if !state.verify_read_auth(&headers, auth.token.as_deref()) {
+        return unauthorized("missing or invalid dashboard token");
+    }
     state.refresh_local_snapshot().await;
     let summary = state.registry.cache_summary(now_ms());
     (StatusCode::OK, Json(summary)).into_response()
@@ -368,6 +596,9 @@ async fn handle_cache_prune(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if !verify_same_origin(&headers) {
+        return forbidden("cross-origin mutation request blocked");
+    }
     if !state.verify_admin_auth(&headers) {
         return unauthorized("missing or invalid dashboard admin token");
     }
@@ -392,7 +623,9 @@ async fn handle_cache_prune(
                 Some(gb) => gb.saturating_mul(GIB),
                 None => match src.cache.status() {
                     Ok(st) => st.max_bytes,
-                    Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+                    Err(err) => {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
+                    }
                 },
             };
             src.cache
@@ -430,46 +663,33 @@ async fn handle_cache_prune(
 
 async fn handle_events_stream(
     State(state): State<DashboardState>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let rx = state.registry.subscribe_events();
+    headers: HeaderMap,
+    Query(auth): Query<AuthQuery>,
+) -> Response {
+    if !state.verify_read_auth(&headers, auth.token.as_deref()) {
+        return unauthorized("missing or invalid dashboard token");
+    }
+    state.ensure_overview_broadcaster();
     state.refresh_local_snapshot().await;
-    let initial = serde_json::to_string(&state.registry.overview(now_ms())).unwrap_or_default();
+    let initial =
+        Arc::new(serde_json::to_string(&state.registry.overview(now_ms())).unwrap_or_default());
+    let _ = state.overview_tx.send(initial.clone());
+    let rx = state.overview_tx.subscribe();
 
-    let s = stream::unfold(
-        (state, rx, Some(initial), tokio::time::interval(Duration::from_secs(1))),
-        |(state, mut rx, mut first, mut ticker)| async move {
-            if let Some(json_str) = first.take() {
-                ticker.tick().await;
-                let ev = Event::default().event("overview").data(json_str);
-                return Some((Ok(ev), (state, rx, None, ticker)));
-            }
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        state.refresh_local_snapshot().await;
-                        let data = serde_json::to_string(&state.registry.overview(now_ms()))
-                            .unwrap_or_default();
-                        let ev = Event::default().event("overview").data(data);
-                        return Some((Ok(ev), (state, rx, None, ticker)));
-                    }
-                    res = rx.recv() => {
-                        match res {
-                            Ok(()) => {
-                                let data = serde_json::to_string(&state.registry.overview(now_ms()))
-                                    .unwrap_or_default();
-                                let ev = Event::default().event("overview").data(data);
-                                return Some((Ok(ev), (state, rx, None, ticker)));
-                            }
-                            Err(RecvError::Lagged(_)) => continue,
-                            Err(RecvError::Closed) => return None,
-                        }
-                    }
-                }
-            }
-        },
-    );
+    let s = stream::unfold((rx, Some(initial)), |(mut rx, mut first)| async move {
+        if let Some(json_str) = first.take() {
+            let ev = Event::default().event("overview").data((*json_str).clone());
+            return Some((Ok::<Event, Infallible>(ev), (rx, None)));
+        }
+        if rx.changed().await.is_err() {
+            return None;
+        }
+        let data = rx.borrow().clone();
+        let ev = Event::default().event("overview").data((*data).clone());
+        Some((Ok::<Event, Infallible>(ev), (rx, None)))
+    });
 
-    Sse::new(s).keep_alive(KeepAlive::default())
+    Sse::new(s).keep_alive(KeepAlive::default()).into_response()
 }
 
 async fn handle_fleet_heartbeat(
@@ -507,7 +727,10 @@ async fn handle_fleet_wakeup(
         LocalSource::InProcess(src) => {
             let job_id = job.id;
             {
-                let mut q = src.high_prio_queue.lock().unwrap();
+                let mut q = src
+                    .high_prio_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if !q.iter().any(|existing| existing.id == job_id) {
                     q.push_back(job);
                 }
@@ -527,34 +750,73 @@ async fn handle_fleet_wakeup(
     }
 }
 
+#[derive(Default, Deserialize)]
+struct LogStreamQuery {
+    #[serde(default)]
+    tail_bytes: Option<u64>,
+    #[serde(default)]
+    since_offset: Option<u64>,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+fn resolved_tail_bytes(q: &LogStreamQuery) -> u64 {
+    q.tail_bytes
+        .unwrap_or(DEFAULT_LOG_TAIL_BYTES)
+        .clamp(1, MAX_LOG_TAIL_BYTES)
+}
+
+fn resolved_resume_offset(headers: &HeaderMap, q: &LogStreamQuery) -> Option<u64> {
+    q.since_offset.or_else(|| {
+        headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    })
+}
+
 async fn handle_local_logs(
     State(state): State<DashboardState>,
     headers: HeaderMap,
     Path(job_id): Path<u64>,
+    Query(q): Query<LogStreamQuery>,
 ) -> Response {
     if !state.verify_fleet_auth(&headers) {
         return unauthorized("missing or invalid fleet token");
     }
-    serve_local_logs_static(&state.local, job_id).await
+    serve_local_logs_static(&state.local, job_id, resolved_tail_bytes(&q)).await
 }
 
 async fn handle_local_logs_stream(
     State(state): State<DashboardState>,
     headers: HeaderMap,
     Path(job_id): Path<u64>,
+    Query(q): Query<LogStreamQuery>,
 ) -> Response {
     if !state.verify_fleet_auth(&headers) {
         return unauthorized("missing or invalid fleet token");
     }
-    serve_local_logs_sse(&state.local, job_id).await
+    serve_local_logs_sse(
+        &state.local,
+        job_id,
+        resolved_tail_bytes(&q),
+        resolved_resume_offset(&headers, &q),
+    )
+    .await
 }
 
 async fn handle_job_logs(
     State(state): State<DashboardState>,
+    headers: HeaderMap,
     Path((node, job_id)): Path<(String, u64)>,
+    Query(q): Query<LogStreamQuery>,
 ) -> Response {
+    if !state.verify_read_auth(&headers, q.token.as_deref()) {
+        return unauthorized("missing or invalid dashboard token");
+    }
+    let tail_bytes = resolved_tail_bytes(&q);
     if state.is_local_node_name(&node) {
-        return serve_local_logs_static(&state.local, job_id).await;
+        return serve_local_logs_static(&state.local, job_id, tail_bytes).await;
     }
     let Some(target) = state.registry.find_node(&node, now_ms()) else {
         return (
@@ -576,21 +838,24 @@ async fn handle_job_logs(
         )
             .into_response();
     };
+    let clean_adv = match validate_advertise_url(adv_url) {
+        Ok(u) => u,
+        Err(reason) => return forbidden(&format!("blocked unsafe worker advertise_url: {reason}")),
+    };
 
-    let url = format!(
-        "{}/api/v1/local/jobs/{job_id}/logs",
-        adv_url.trim_end_matches('/')
-    );
+    let url = format!("{clean_adv}/api/v1/local/jobs/{job_id}/logs?tail_bytes={tail_bytes}");
     let mut req = state.http_client.get(&url);
     if let Some(tok) = state.fleet_token.as_deref() {
         req = req.bearer_auth(tok);
     }
     match req.send().await {
         Ok(resp) => {
-            let status = StatusCode::from_u16(resp.status().as_u16())
-                .unwrap_or(StatusCode::BAD_GATEWAY);
-            let bytes = resp.bytes().await.unwrap_or_default();
-            let mut out = Response::new(Body::from(bytes));
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let body_stream = resp
+                .bytes_stream()
+                .map(|item| item.map_err(|e| std::io::Error::other(e.to_string())));
+            let mut out = Response::new(Body::from_stream(body_stream));
             *out.status_mut() = status;
             out.headers_mut().insert(
                 header::CONTENT_TYPE,
@@ -608,10 +873,17 @@ async fn handle_job_logs(
 
 async fn handle_job_logs_stream(
     State(state): State<DashboardState>,
+    headers: HeaderMap,
     Path((node, job_id)): Path<(String, u64)>,
+    Query(q): Query<LogStreamQuery>,
 ) -> Response {
+    if !state.verify_read_auth(&headers, q.token.as_deref()) {
+        return unauthorized("missing or invalid dashboard token");
+    }
+    let tail_bytes = resolved_tail_bytes(&q);
+    let resume_offset = resolved_resume_offset(&headers, &q);
     if state.is_local_node_name(&node) {
-        return serve_local_logs_sse(&state.local, job_id).await;
+        return serve_local_logs_sse(&state.local, job_id, tail_bytes, resume_offset).await;
     }
     let Some(target) = state.registry.find_node(&node, now_ms()) else {
         return (
@@ -633,14 +905,22 @@ async fn handle_job_logs_stream(
         )
             .into_response();
     };
+    let clean_adv = match validate_advertise_url(adv_url) {
+        Ok(u) => u,
+        Err(reason) => return forbidden(&format!("blocked unsafe worker advertise_url: {reason}")),
+    };
 
-    let url = format!(
-        "{}/api/v1/local/jobs/{job_id}/logs/stream",
-        adv_url.trim_end_matches('/')
-    );
+    let mut url =
+        format!("{clean_adv}/api/v1/local/jobs/{job_id}/logs/stream?tail_bytes={tail_bytes}");
+    if let Some(off) = resume_offset {
+        url.push_str(&format!("&since_offset={off}"));
+    }
     let mut req = state.stream_client.get(&url);
     if let Some(tok) = state.fleet_token.as_deref() {
         req = req.bearer_auth(tok);
+    }
+    if let Some(off) = resume_offset {
+        req = req.header("Last-Event-ID", off.to_string());
     }
     let resp = match req.send().await {
         Ok(r) => r,
@@ -653,24 +933,23 @@ async fn handle_job_logs_stream(
         }
     };
     if !resp.status().is_success() {
-        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        let status =
+            StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         let body = resp.text().await.unwrap_or_default();
         return (status, body).into_response();
     }
 
-    let body_stream = resp.bytes_stream().map(|item| {
-        item.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
-    });
+    let body_stream = resp
+        .bytes_stream()
+        .map(|item| item.map_err(|e| std::io::Error::other(e.to_string())));
     let mut out = Response::new(Body::from_stream(body_stream));
     *out.status_mut() = StatusCode::OK;
     out.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/event-stream"),
     );
-    out.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-cache"),
-    );
+    out.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     out.headers_mut().insert(
         header::HeaderName::from_static("x-accel-buffering"),
         HeaderValue::from_static("no"),
@@ -678,39 +957,73 @@ async fn handle_job_logs_stream(
     out
 }
 
-async fn serve_local_logs_static(local: &LocalSource, job_id: u64) -> Response {
+async fn serve_local_logs_static(local: &LocalSource, job_id: u64, tail_bytes: u64) -> Response {
     match local {
         LocalSource::InProcess(src) => {
             let log_path = src.paths.job_log_path(job_id);
-            match tokio::fs::read(&log_path).await {
-                Ok(bytes) => {
-                    let mut resp = Response::new(Body::from(bytes));
-                    *resp.status_mut() = StatusCode::OK;
-                    resp.headers_mut().insert(
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static("text/plain; charset=utf-8"),
-                    );
-                    resp
+            let mut file = match tokio::fs::File::open(&log_path).await {
+                Ok(f) => f,
+                Err(_) => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        format!("no log file for job {job_id}"),
+                    )
+                        .into_response();
                 }
-                Err(_) => (
-                    StatusCode::NOT_FOUND,
-                    format!("no log file for job {job_id}"),
-                )
-                    .into_response(),
+            };
+            let file_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+            let start = file_len.saturating_sub(tail_bytes);
+            if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
+            let remaining = file_len.saturating_sub(start);
+            let s = stream::unfold((file, remaining), |(mut f, rem)| async move {
+                if rem == 0 {
+                    return None;
+                }
+                let to_read = (rem as usize).min(64 * 1024);
+                let mut buf = vec![0u8; to_read];
+                match f.read(&mut buf).await {
+                    Ok(0) | Err(_) => None,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Some((
+                            Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                            (f, rem.saturating_sub(n as u64)),
+                        ))
+                    }
+                }
+            });
+            let mut resp = Response::new(Body::from_stream(s));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            if let Ok(len_hv) = HeaderValue::from_str(&remaining.to_string()) {
+                resp.headers_mut().insert(header::CONTENT_LENGTH, len_hv);
+            }
+            resp
         }
         LocalSource::Control(src) => {
-            let mut buf = Vec::new();
+            let cap = tail_bytes.min(MAX_LOG_TAIL_BYTES) as usize;
+            let mut ring: VecDeque<u8> = VecDeque::with_capacity(cap.min(64 * 1024));
             match src
                 .client
                 .stream_logs(job_id, false, |chunk| {
-                    buf.extend_from_slice(chunk);
+                    for &b in chunk {
+                        if ring.len() >= cap {
+                            ring.pop_front();
+                        }
+                        ring.push_back(b);
+                    }
                     Ok(())
                 })
                 .await
             {
                 Ok(()) => {
-                    let mut resp = Response::new(Body::from(buf));
+                    let bytes: Vec<u8> = ring.into_iter().collect();
+                    let mut resp = Response::new(Body::from(bytes));
                     *resp.status_mut() = StatusCode::OK;
                     resp.headers_mut().insert(
                         header::CONTENT_TYPE,
@@ -721,22 +1034,30 @@ async fn serve_local_logs_static(local: &LocalSource, job_id: u64) -> Response {
                 Err(err) => (StatusCode::NOT_FOUND, err.to_string()).into_response(),
             }
         }
-        LocalSource::None => (
-            StatusCode::NOT_FOUND,
-            "node has no local job log store",
-        )
-            .into_response(),
+        LocalSource::None => {
+            (StatusCode::NOT_FOUND, "node has no local job log store").into_response()
+        }
     }
 }
 
-async fn serve_local_logs_sse(local: &LocalSource, job_id: u64) -> Response {
+async fn serve_local_logs_sse(
+    local: &LocalSource,
+    job_id: u64,
+    tail_bytes: u64,
+    resume_offset: Option<u64>,
+) -> Response {
     match local {
         LocalSource::InProcess(src) => {
-            // Subscribe before reading existing file so no lines are missed or duplicated.
+            // Subscribe before opening existing file so no live lines are missed or duplicated.
             let rx = src.log_hub.subscribe(job_id);
             let log_path = src.paths.job_log_path(job_id);
-            let initial = tokio::fs::read(&log_path).await.unwrap_or_default();
-            if initial.is_empty() && rx.is_none() {
+            let file_opt = tokio::fs::File::open(&log_path).await.ok();
+            let file_len = match &file_opt {
+                Some(f) => f.metadata().await.map(|m| m.len()).unwrap_or(0),
+                None => 0,
+            };
+
+            if file_opt.is_none() && rx.is_none() {
                 let done_event = Event::default()
                     .event("done")
                     .data(json!({ "eof": true, "missing": true }).to_string());
@@ -744,27 +1065,67 @@ async fn serve_local_logs_sse(local: &LocalSource, job_id: u64) -> Response {
                 return Sse::new(s).keep_alive(KeepAlive::default()).into_response();
             }
 
-            let initial_len = initial.len() as u64;
-            let initial_lines = split_initial_lines(&initial);
+            // Compute starting byte offset for incremental file tail streaming.
+            let mut reader_opt: Option<(BufReader<tokio::fs::File>, u64)> = None;
+            let mut min_offset = file_len;
+            if let Some(mut file) = file_opt {
+                let start = match resume_offset {
+                    Some(off) => off.min(file_len).max(file_len.saturating_sub(tail_bytes)),
+                    None => file_len.saturating_sub(tail_bytes),
+                };
+                if file.seek(SeekFrom::Start(start)).await.is_ok() {
+                    let mut br = BufReader::with_capacity(16 * 1024, file);
+                    let mut cur_offset = start;
+                    // When tail-seeking mid-file without explicit resume_offset, align to next line.
+                    if start > 0 && resume_offset.is_none() {
+                        let mut discard = Vec::new();
+                        if let Ok(n) = br.read_until(b'\n', &mut discard).await {
+                            cur_offset = cur_offset.saturating_add(n as u64);
+                        }
+                    }
+                    min_offset = cur_offset.max(file_len);
+                    reader_opt = Some((br, cur_offset));
+                }
+            }
 
             let s = stream::unfold(
-                (initial_lines, rx, initial_len, false),
-                |(mut pending, mut rx_opt, min_offset, done)| async move {
+                (reader_opt, rx, min_offset, false),
+                |(mut reader_opt, mut rx_opt, min_offset, done)| async move {
                     if done {
                         return None;
                     }
-                    if let Some((off, line)) = pending.pop_front() {
-                        let data = json!({ "offset": off, "line": line }).to_string();
-                        return Some((
-                            Ok::<Event, Infallible>(Event::default().event("log").data(data)),
-                            (pending, rx_opt, min_offset, false),
-                        ));
+                    if let Some((mut br, cur_offset)) = reader_opt.take() {
+                        let mut raw_line = Vec::new();
+                        match read_capped_line(&mut br, &mut raw_line, MAX_LOG_LINE_BYTES).await {
+                            Ok(n) if n > 0 => {
+                                let next_offset = cur_offset.saturating_add(n as u64);
+                                let line = String::from_utf8_lossy(&raw_line).into_owned();
+                                let data =
+                                    json!({ "offset": next_offset, "line": line }).to_string();
+                                let ev = Event::default()
+                                    .id(next_offset.to_string())
+                                    .event("log")
+                                    .data(data);
+                                return Some((
+                                    Ok::<Event, Infallible>(ev),
+                                    (
+                                        Some((br, next_offset)),
+                                        rx_opt,
+                                        min_offset.max(next_offset),
+                                        false,
+                                    ),
+                                ));
+                            }
+                            _ => {
+                                // Reached EOF of historical file; fall through to live broadcast rx.
+                            }
+                        }
                     }
                     let Some(rx) = rx_opt.as_mut() else {
                         let data = json!({ "eof": true }).to_string();
                         return Some((
                             Ok::<Event, Infallible>(Event::default().event("done").data(data)),
-                            (pending, None, min_offset, true),
+                            (None, None, min_offset, true),
                         ));
                     };
                     loop {
@@ -773,12 +1134,15 @@ async fn serve_local_logs_sse(local: &LocalSource, job_id: u64) -> Response {
                                 if end_offset <= min_offset {
                                     continue;
                                 }
-                                let data = json!({ "offset": end_offset, "line": line }).to_string();
+                                let data =
+                                    json!({ "offset": end_offset, "line": line }).to_string();
+                                let ev = Event::default()
+                                    .id(end_offset.to_string())
+                                    .event("log")
+                                    .data(data);
                                 return Some((
-                                    Ok::<Event, Infallible>(
-                                        Event::default().event("log").data(data),
-                                    ),
-                                    (pending, rx_opt, min_offset.max(end_offset), false),
+                                    Ok::<Event, Infallible>(ev),
+                                    (None, rx_opt, min_offset.max(end_offset), false),
                                 ));
                             }
                             Err(RecvError::Lagged(_)) => continue,
@@ -788,7 +1152,7 @@ async fn serve_local_logs_sse(local: &LocalSource, job_id: u64) -> Response {
                                     Ok::<Event, Infallible>(
                                         Event::default().event("done").data(data),
                                     ),
-                                    (pending, None, min_offset, true),
+                                    (None, None, min_offset, true),
                                 ));
                             }
                         }
@@ -800,9 +1164,11 @@ async fn serve_local_logs_sse(local: &LocalSource, job_id: u64) -> Response {
         LocalSource::Control(src) => {
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
             let client = src.client.clone();
+            let skip_before = resume_offset.unwrap_or(0);
             tokio::spawn(async move {
                 let mut offset = 0u64;
                 let mut buf = String::new();
+                let mut pending_events: Vec<Event> = Vec::new();
                 let res = client
                     .stream_logs(job_id, true, |chunk| {
                         let text = String::from_utf8_lossy(chunk);
@@ -811,16 +1177,35 @@ async fn serve_local_logs_sse(local: &LocalSource, job_id: u64) -> Response {
                             let line = buf[..=pos].to_string();
                             buf.drain(..=pos);
                             offset = offset.saturating_add(line.len() as u64);
-                            let data = json!({ "offset": offset, "line": line }).to_string();
-                            let _ = tx.try_send(Ok(Event::default().event("log").data(data)));
+                            if offset > skip_before {
+                                let data = json!({ "offset": offset, "line": line }).to_string();
+                                pending_events.push(
+                                    Event::default()
+                                        .id(offset.to_string())
+                                        .event("log")
+                                        .data(data),
+                                );
+                            }
                         }
                         Ok(())
                     })
                     .await;
+                for ev in pending_events {
+                    if tx.send(Ok(ev)).await.is_err() {
+                        return;
+                    }
+                }
                 if !buf.is_empty() {
                     offset = offset.saturating_add(buf.len() as u64);
-                    let data = json!({ "offset": offset, "line": buf }).to_string();
-                    let _ = tx.send(Ok(Event::default().event("log").data(data))).await;
+                    if offset > skip_before {
+                        let data = json!({ "offset": offset, "line": buf }).to_string();
+                        let _ = tx
+                            .send(Ok(Event::default()
+                                .id(offset.to_string())
+                                .event("log")
+                                .data(data)))
+                            .await;
+                    }
                 }
                 let eof = match res {
                     Ok(()) => json!({ "eof": true }),
@@ -830,26 +1215,360 @@ async fn serve_local_logs_sse(local: &LocalSource, job_id: u64) -> Response {
                     .send(Ok(Event::default().event("done").data(eof.to_string())))
                     .await;
             });
-            let s = stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|ev| (ev, rx))
-            });
+            let s = stream::unfold(
+                rx,
+                |mut rx| async move { rx.recv().await.map(|ev| (ev, rx)) },
+            );
             Sse::new(s).keep_alive(KeepAlive::default()).into_response()
         }
-        LocalSource::None => (
-            StatusCode::NOT_FOUND,
-            "node has no local job log store",
-        )
-            .into_response(),
+        LocalSource::None => {
+            (StatusCode::NOT_FOUND, "node has no local job log store").into_response()
+        }
     }
 }
 
-fn split_initial_lines(initial: &[u8]) -> VecDeque<(u64, String)> {
-    let text = String::from_utf8_lossy(initial);
-    let mut out = VecDeque::new();
-    let mut offset = 0u64;
-    for part in text.split_inclusive('\n') {
-        offset = offset.saturating_add(part.len() as u64);
-        out.push_back((offset, part.to_string()));
+async fn read_capped_line(
+    br: &mut BufReader<tokio::fs::File>,
+    out: &mut Vec<u8>,
+    max_len: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let available = br.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let budget = max_len.saturating_sub(total);
+        if budget == 0 {
+            return Ok(total);
+        }
+        let slice = &available[..available.len().min(budget)];
+        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            out.extend_from_slice(&slice[..take]);
+            br.consume(take);
+            total += take;
+            return Ok(total);
+        }
+        let take = slice.len();
+        out.extend_from_slice(slice);
+        br.consume(take);
+        total += take;
+        if total >= max_len {
+            return Ok(total);
+        }
     }
-    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::{BudgetSnapshot, HostResources, ResourceBudget};
+    use crate::cache_server::{CacheServerState, CacheStatus};
+    use crate::config::{NodeConfig, PoolConfig, PoolPlatform};
+    use crate::fleet::FleetPoolSnapshot;
+    use crate::statedb::JobCounts;
+    use axum::http::Method;
+    use std::path::PathBuf;
+    use tokio::net::TcpListener;
+
+    async fn build_test_dashboard(
+        auth_read: bool,
+        admin_token: Option<&str>,
+    ) -> (String, DashboardState, PathBuf) {
+        let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".tmp")
+            .join(format!("dash-unit-{}", uuid::Uuid::new_v4()));
+        let paths = RuntimePaths::from_home(&tmp, None);
+        paths.ensure_dirs().unwrap();
+        let db = StateDb::open(&paths.state_db).unwrap();
+        let cache = CacheServerState::new(
+            db.clone(),
+            paths.actions_cache_dir.clone(),
+            1,
+            "http://127.0.0.1:0".into(),
+        )
+        .unwrap();
+        let node_cfg = NodeConfig {
+            name: "dash-node".into(),
+            ..Default::default()
+        };
+        let budget = ResourceBudget::with_probe(
+            &node_cfg,
+            Arc::new(Notify::new()),
+            Arc::new(|| HostResources {
+                total_cpus: 4,
+                total_memory_mib: 8192,
+                available_memory_mib: 6144,
+            }),
+        );
+        let src = LocalNodeSource {
+            node_name: "dash-node".into(),
+            role: FleetRole::Hub,
+            started_at: Instant::now(),
+            advertise_url: None,
+            pools: Arc::new(vec![PoolConfig {
+                name: "p1".into(),
+                platform: Some(PoolPlatform::Linux),
+                image: "img:latest".into(),
+                labels: vec!["self-hosted".into(), "linux".into()],
+                cpus: 2,
+                memory_mib: 2048,
+                disk_gb: None,
+                max_concurrency: 1,
+                toolchain_volume: "vol".into(),
+                toolchain_size_gb: 10,
+                runner_cmd: None,
+                env: HashMap::new(),
+                auto_warmup: true,
+            }]),
+            warmup_states: Arc::new(Mutex::new(HashMap::from([(
+                "p1".to_string(),
+                PoolWarmupState {
+                    ready: false,
+                    last_error: Some("snapshot timeout".into()),
+                },
+            )]))),
+            budget,
+            db,
+            cache,
+            log_hub: LogHub::new(),
+            paths,
+            high_prio_queue: Arc::new(Mutex::new(VecDeque::new())),
+            scheduler_wakeup: Arc::new(Notify::new()),
+        };
+        let reg = FleetRegistry::new("dash-node".into(), FleetRole::Hub, 15);
+        let state = DashboardState::new(
+            reg,
+            LocalSource::InProcess(Box::new(src)),
+            Some("fleet-secret".into()),
+            admin_token.is_some(),
+            admin_token.map(ToOwned::to_owned),
+        )
+        .with_auth_read(auth_read);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = dashboard_router(state.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), state, tmp)
+    }
+
+    #[tokio::test]
+    async fn streaming_tail_logs_last_event_id_auth_read_origin_and_no_redirect_ssrf() {
+        let (base, state, tmp) = build_test_dashboard(true, Some("adm-secret")).await;
+        let http = Client::new();
+
+        // 1. Write a multi-line log file for job 555.
+        let log_path = match &state.local {
+            LocalSource::InProcess(src) => src.paths.job_log_path(555),
+            _ => unreachable!(),
+        };
+        let content = "line-0001\nline-0002\nline-0003\nline-0004\n";
+        std::fs::write(&log_path, content).unwrap();
+
+        // 2. auth_read=true blocks unauthenticated reads with 401 and returns security headers.
+        let unauth = http
+            .get(format!("{base}/api/v1/overview"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            unauth
+                .headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+
+        // Authorized overview reports real warmup_ready=false and warmup_error!
+        let ov: serde_json::Value = http
+            .get(format!("{base}/api/v1/overview"))
+            .bearer_auth("adm-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ov["nodes"][0]["pools"][0]["warmup_ready"], false);
+        assert_eq!(
+            ov["nodes"][0]["pools"][0]["warmup_error"],
+            "snapshot timeout"
+        );
+
+        // 3. Static log tail_bytes returns only the last 10 bytes ("line-0004\n").
+        let tail_text = http
+            .get(format!(
+                "{base}/api/v1/jobs/dash-node/555/logs?tail_bytes=10"
+            ))
+            .bearer_auth("adm-secret")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(tail_text, "line-0004\n");
+
+        // 4. SSE log with Last-Event-ID=20 skips first two 10-byte lines and emits line-0003 + line-0004.
+        let sse_text = http
+            .get(format!(
+                "{base}/api/v1/jobs/dash-node/555/logs/stream?token=adm-secret"
+            ))
+            .header("Last-Event-ID", "20")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!sse_text.contains("line-0001"), "sse={sse_text:?}");
+        assert!(!sse_text.contains("line-0002"), "sse={sse_text:?}");
+        assert!(sse_text.contains("line-0003"), "sse={sse_text:?}");
+        assert!(sse_text.contains("line-0004"), "sse={sse_text:?}");
+        assert!(sse_text.contains("id: 30"), "missing SSE id for resume");
+
+        // 5. Cross-origin POST /api/v1/cache/prune is blocked with 403 even with valid token.
+        let cross_origin = http
+            .request(Method::POST, format!("{base}/api/v1/cache/prune"))
+            .bearer_auth("adm-secret")
+            .header("Origin", "https://evil.example.com")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+
+        // 6. Malicious worker attempting 302 redirect does NOT cause Hub to leak fleet_token.
+        let leaked_token = Arc::new(Mutex::new(false));
+        let leaked_c = leaked_token.clone();
+        let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_addr = trap_listener.local_addr().unwrap();
+        let trap_app = Router::new().route(
+            "/steal",
+            get(move |headers: HeaderMap| {
+                let leaked_c = leaked_c.clone();
+                async move {
+                    if headers.contains_key(header::AUTHORIZATION) {
+                        *leaked_c.lock().unwrap() = true;
+                    }
+                    "stolen"
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(trap_listener, trap_app).await;
+        });
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let trap_url = format!("http://{trap_addr}/steal");
+        let redir_app = Router::new().route(
+            "/api/v1/local/jobs/{job_id}/logs",
+            get(move || {
+                let loc = trap_url.clone();
+                async move {
+                    let mut resp = Response::new(Body::empty());
+                    *resp.status_mut() = StatusCode::FOUND;
+                    resp.headers_mut()
+                        .insert(header::LOCATION, HeaderValue::from_str(&loc).unwrap());
+                    resp
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(redir_listener, redir_app).await;
+        });
+
+        let make_worker_hb = |name: &str, adv: &str| NodeHeartbeatPayload {
+            node_name: name.into(),
+            role: FleetRole::Worker,
+            host_os: "linux".into(),
+            host_arch: "amd64".into(),
+            version: "0.2.0".into(),
+            uptime_secs: 10,
+            advertise_url: Some(adv.into()),
+            budget: BudgetSnapshot {
+                max_vcpus: 4,
+                allocated_vcpus: 0,
+                max_memory_mib: 4096,
+                allocated_memory_mib: 0,
+                reserve_memory_mib: 512,
+                host: HostResources::default(),
+                pool_active: HashMap::new(),
+            },
+            pools: vec![FleetPoolSnapshot {
+                name: "p".into(),
+                platform: "linux".into(),
+                oci_platform: "linux/amd64".into(),
+                image: "img".into(),
+                labels: vec!["self-hosted".into()],
+                cpus: 2,
+                memory_mib: 2048,
+                active_slots: 0,
+                max_concurrency: 1,
+                toolchain_volume: "v".into(),
+                auto_warmup: false,
+                warmup_ready: false,
+                warmup_error: None,
+            }],
+            job_counts: JobCounts::default(),
+            recent_jobs: vec![],
+            cache: CacheStatus {
+                root_dir: "/c".into(),
+                max_gb: 1,
+                max_bytes: GIB,
+                total_bytes: 0,
+                entry_count: 0,
+                hits: 0,
+                misses: 0,
+                hit_rate: 0.0,
+                bytes_served: 0,
+                bytes_stored: 0,
+            },
+            sent_at_ms: now_ms(),
+        };
+
+        // Worker advertising 169.254.169.254 has advertise_url stripped -> 502 (never dialed!).
+        state.registry.upsert_heartbeat(make_worker_hb(
+            "imds-worker",
+            "http://169.254.169.254/latest",
+        ));
+        let imds_resp = http
+            .get(format!("{base}/api/v1/jobs/imds-worker/1/logs"))
+            .bearer_auth("adm-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(imds_resp.status(), StatusCode::BAD_GATEWAY);
+
+        // Worker returning 302 redirect is NOT followed by Hub proxy client -> token never leaked!
+        state.registry.upsert_heartbeat(make_worker_hb(
+            "redir-worker",
+            &format!("http://{redir_addr}"),
+        ));
+        let redir_resp = http
+            .get(format!("{base}/api/v1/jobs/redir-worker/1/logs"))
+            .bearer_auth("adm-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redir_resp.status(), StatusCode::FOUND);
+        assert!(
+            !*leaked_token.lock().unwrap(),
+            "Hub must NEVER follow redirects when sending fleet_token"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -500,12 +500,171 @@ main().catch((err) => {
         .status()
         .await
         .expect("failed to execute node binary");
-    assert!(status.success(), "node protobuf simulation failed: {status}");
+    assert!(
+        status.success(),
+        "node protobuf simulation failed: {status}"
+    );
 
     let cache_st = state.status().unwrap();
     assert_eq!(cache_st.entry_count, 1);
     assert_eq!(
         cache_st.hits, 1,
         "expected exact local cache hit == 1 for protobuf test, got {cache_st:?}"
+    );
+}
+
+#[tokio::test]
+async fn node_runner_worker_authenticated_twirp_v2_and_signed_sas_urls() {
+    let dir = TempDir::new("node-hook-auth-e2e");
+    let db = StateDb::open(&dir.0.join("state.db")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let secret = b"node-worker-shared-hmac-secret-9999".to_vec();
+    let state = CacheServerState::new_with_auth(
+        db,
+        dir.0.join("actions-cache"),
+        1,
+        base_url.clone(),
+        secret.clone(),
+    )
+    .unwrap()
+    .with_max_bytes(64 * 1024 * 1024);
+    let router = cache_router(state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let hooks_dir = dir.0.join("hooks-auth");
+    oskit_client::archive::unpack_tar_to_dir(
+        bytes::Bytes::from(build_cache_hooks_tar(PoolPlatform::Linux)),
+        &hooks_dir,
+    )
+    .await
+    .unwrap();
+    let hook_cjs = hooks_dir.join("rk-cache-hook.cjs");
+
+    let jwt = runnerkit::oskit_runner::mint_runtime_jwt_with_secret(&secret);
+    let mut container_env = build_cache_env(PoolPlatform::Linux, &base_url, &jwt);
+    container_env.insert(
+        "NODE_OPTIONS".to_string(),
+        merge_node_options(None, &hook_cjs.to_string_lossy()),
+    );
+
+    let worker_js = dir.0.join("fake-runner-worker-auth.cjs");
+    let step_js = dir.0.join("fake-actions-cache-v4-auth.cjs");
+
+    std::fs::write(
+        &worker_js,
+        r#"'use strict';
+const { spawnSync } = require('node:child_process');
+const stepEnv = Object.assign({}, process.env, {
+  ACTIONS_CACHE_URL: 'https://results-receiver.actions.githubusercontent.com/',
+  ACTIONS_RESULTS_URL: 'https://results-receiver.actions.githubusercontent.com/',
+  ACTIONS_RUNTIME_TOKEN: 'overwritten-cloud-token',
+});
+const res = spawnSync(process.execPath, [process.argv[2], process.argv[3]], {
+  env: stepEnv,
+  stdio: 'inherit',
+});
+process.exit(res.status === null ? 1 : res.status);
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &step_js,
+        r#"'use strict';
+const assert = require('node:assert/strict');
+
+async function main() {
+  const expectedBase = process.argv[2].endsWith('/') ? process.argv[2] : process.argv[2] + '/';
+  const token = process.env.ACTIONS_RUNTIME_TOKEN;
+
+  // Unauthenticated Twirp call must fail with 401.
+  const unauthRes = await fetch(
+    new URL('/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry', expectedBase),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: 'auth-k1', version: 'v1' }),
+    }
+  );
+  assert.equal(unauthRes.status, 401);
+
+  const authHeaders = {
+    'Authorization': `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+
+  // CreateCacheEntry with valid JWT returns SAS-signed uploadUrl.
+  const createRes = await fetch(
+    new URL('/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry', expectedBase),
+    { method: 'POST', headers: authHeaders, body: JSON.stringify({ key: 'auth-k1', version: 'v1' }) }
+  );
+  assert.equal(createRes.status, 200);
+  const createBody = await createRes.json();
+  const uploadUrl = createBody.signedUploadUrl;
+  assert.ok(uploadUrl.includes('sig=') && uploadUrl.includes('exp='));
+
+  // Simulate real Azure Storage Blob SDK appending &comp=block&blockid=... WITHOUT Bearer header!
+  const b1 = Buffer.from('blk-auth-1').toString('base64');
+  const putUrl = new URL(uploadUrl);
+  putUrl.searchParams.set('comp', 'block');
+  putUrl.searchParams.set('blockid', b1);
+  assert.equal((await fetch(putUrl, { method: 'PUT', body: 'AUTH-PAYLOAD-OK' })).status, 201);
+
+  const listUrl = new URL(uploadUrl);
+  listUrl.searchParams.set('comp', 'blocklist');
+  const xml = `<?xml version="1.0" encoding="utf-8"?><BlockList><Latest>${b1}</Latest></BlockList>`;
+  assert.equal((await fetch(listUrl, { method: 'PUT', body: xml })).status, 201);
+
+  const finRes = await fetch(
+    new URL('/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload', expectedBase),
+    {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ key: 'auth-k1', version: 'v1', sizeBytes: '15' }),
+    }
+  );
+  assert.equal(finRes.status, 200);
+
+  const dlRes = await fetch(
+    new URL('/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL', expectedBase),
+    { method: 'POST', headers: authHeaders, body: JSON.stringify({ key: 'auth-k1', version: 'v1' }) }
+  );
+  assert.equal(dlRes.status, 200);
+  const dlBody = await dlRes.json();
+  assert.equal(dlBody.ok, true);
+  const dlUrl = dlBody.signedDownloadUrl;
+  assert.ok(dlUrl.includes('sig=') && dlUrl.includes('exp='));
+
+  // Download without Bearer header succeeds via SAS query signature, while stripped query gets 401!
+  const strippedUrl = dlUrl.split('?')[0];
+  assert.equal((await fetch(strippedUrl)).status, 401);
+  const blobRes = await fetch(dlUrl);
+  assert.equal(blobRes.status, 200);
+  assert.equal(await blobRes.text(), 'AUTH-PAYLOAD-OK');
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#,
+    )
+    .unwrap();
+
+    let status = Command::new("node")
+        .arg(&worker_js)
+        .arg(&step_js)
+        .arg(&base_url)
+        .envs(&container_env)
+        .status()
+        .await
+        .expect("failed to execute node binary");
+    assert!(
+        status.success(),
+        "authenticated node worker test failed: {status}"
     );
 }

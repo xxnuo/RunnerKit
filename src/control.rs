@@ -1,7 +1,7 @@
 use crate::budget::{BudgetSnapshot, ResourceBudget};
 use crate::cache_server::{CachePruneResult, CacheServerState, CacheStatus};
 use crate::config::{PoolConfig, RuntimePaths};
-use crate::oskit_runner::LogHub;
+use crate::oskit_runner::{LogHub, PoolWarmupState};
 use crate::statedb::{JobCounts, JobRecord, StateDb};
 use anyhow::{bail, Result};
 use axum::body::{Body, Bytes};
@@ -13,7 +13,8 @@ use axum::{Json, Router};
 use futures_util::stream;
 use oskit_client::{Endpoint, Transport};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::io::AsyncReadExt;
 use tokio::sync::broadcast::error::RecvError;
@@ -31,6 +32,12 @@ pub struct PoolStatus {
     pub active_slots: usize,
     pub max_concurrency: usize,
     pub toolchain_volume: String,
+    #[serde(default)]
+    pub auto_warmup: bool,
+    #[serde(default)]
+    pub warmup_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +57,7 @@ pub struct ControlState {
     pub node_name: String,
     pub started_at: Instant,
     pub pools: Arc<Vec<PoolConfig>>,
+    pub warmup_states: Arc<Mutex<HashMap<String, PoolWarmupState>>>,
     pub budget: ResourceBudget,
     pub db: StateDb,
     pub cache: CacheServerState,
@@ -79,19 +87,30 @@ async fn handle_status(State(state): State<ControlState>) -> Response {
         Ok(c) => c,
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     };
+    let warmups = state
+        .warmup_states
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let pools = state
         .pools
         .iter()
-        .map(|p| PoolStatus {
-            name: p.name.clone(),
-            platform: p.resolved_platform().to_string(),
-            image: p.image.clone(),
-            labels: p.normalized_labels(),
-            cpus: p.cpus,
-            memory_mib: p.memory_mib,
-            active_slots: *budget.pool_active.get(&p.name).unwrap_or(&0),
-            max_concurrency: p.max_concurrency,
-            toolchain_volume: p.toolchain_volume.clone(),
+        .map(|p| {
+            let ws = warmups.get(&p.name);
+            PoolStatus {
+                name: p.name.clone(),
+                platform: p.resolved_platform().to_string(),
+                image: p.image.clone(),
+                labels: p.normalized_labels(),
+                cpus: p.cpus,
+                memory_mib: p.memory_mib,
+                active_slots: *budget.pool_active.get(&p.name).unwrap_or(&0),
+                max_concurrency: p.max_concurrency,
+                toolchain_volume: p.toolchain_volume.clone(),
+                auto_warmup: p.auto_warmup,
+                warmup_ready: ws.map(|w| w.ready).unwrap_or(false),
+                warmup_error: ws.and_then(|w| w.last_error.clone()),
+            }
         })
         .collect();
 
@@ -160,7 +179,7 @@ async fn handle_logs(
     };
     let initial_len = initial.len() as u64;
 
-    if !q.follow || rx.is_none() {
+    let Some(rx) = rx.filter(|_| q.follow) else {
         let mut resp = Response::new(Body::from(initial));
         *resp.status_mut() = StatusCode::OK;
         resp.headers_mut().insert(
@@ -168,15 +187,17 @@ async fn handle_logs(
             HeaderValue::from_static("text/plain; charset=utf-8"),
         );
         return resp;
-    }
+    };
 
-    let rx = rx.unwrap();
     let s = stream::unfold(
         (Some(Bytes::from(initial)), Some(rx), initial_len),
         |(mut init, mut rx_opt, min_offset)| async move {
             if let Some(bytes) = init.take() {
                 if !bytes.is_empty() {
-                    return Some((Ok::<Bytes, std::io::Error>(bytes), (None, rx_opt, min_offset)));
+                    return Some((
+                        Ok::<Bytes, std::io::Error>(bytes),
+                        (None, rx_opt, min_offset),
+                    ));
                 }
             }
             let rx = rx_opt.as_mut()?;
@@ -220,10 +241,7 @@ pub struct PruneRequest {
     pub max_gb: Option<u64>,
 }
 
-async fn handle_cache_prune(
-    State(state): State<ControlState>,
-    body: Bytes,
-) -> Response {
+async fn handle_cache_prune(State(state): State<ControlState>, body: Bytes) -> Response {
     let req: PruneRequest = if body.is_empty() {
         PruneRequest::default()
     } else {
@@ -236,7 +254,9 @@ async fn handle_cache_prune(
         Some(gb) => gb.saturating_mul(GIB),
         None => match state.cache.status() {
             Ok(st) => st.max_bytes,
-            Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+            Err(err) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
+            }
         },
     };
     match state.cache.prune_to_bytes(target).await {
@@ -418,7 +438,10 @@ impl ControlClient {
     }
 
     pub async fn status(&self) -> Result<DaemonStatus> {
-        let resp = self.transport.request("GET", "/v1/status", &[], None).await?;
+        let resp = self
+            .transport
+            .request("GET", "/v1/status", &[], None)
+            .await?;
         if !resp.is_success() {
             return Err(resp.into_api_error().await.into());
         }

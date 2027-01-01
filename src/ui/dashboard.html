@@ -540,6 +540,7 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
     cache: { eyebrow: 'DUAL-LAYER CACHE', title: '双层缓存中心', sub: 'L2 actions/cache 全局配额、命中率、流量节省与在线清理' }
   };
 
+  var MAX_LOG_LINES = 5000;
   var state = {
     view: 'overview',
     overview: null,
@@ -547,7 +548,9 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
     eventSource: null,
     logSource: null,
     logLines: [],
-    activeLog: null
+    droppedLogLines: 0,
+    activeLog: null,
+    lastJobsRefreshMs: 0
   };
 
   var esc = function (s) {
@@ -691,11 +694,14 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
       tbody.innerHTML = '<tr><td colspan="7" class="empty">暂无构建任务</td></tr>';
     } else {
       tbody.innerHTML = recent.slice(0, 12).map(function (j) {
+        var errLine = j.last_error
+          ? '<div style="font-size:11.5px;color:var(--bad);margin-top:2px">' + esc(j.last_error) + '</div>'
+          : '';
         return '<tr class="clickable" data-node="' + esc(j.node_name) + '" data-job="' + esc(j.job_id) + '" data-repo="' + esc(j.repo) + '" data-name="' + esc(j.name) + '">' +
           '<td class="mono">#' + esc(j.job_id) + '</td>' +
           '<td class="mono">' + esc(j.node_name) + '</td>' +
           '<td class="mono">' + esc(j.pool) + '</td>' +
-          '<td><div>' + esc(j.repo) + '</div><div style="font-size:12px;color:var(--muted)">' + esc(j.name) + '</div></td>' +
+          '<td><div>' + esc(j.repo) + '</div><div style="font-size:12px;color:var(--muted)">' + esc(j.name) + '</div>' + errLine + '</td>' +
           '<td>' + jobStatusBadge(j.status) + '</td>' +
           '<td class="mono">' + fmtMs(j.vm_boot_ms) + '</td>' +
           '<td class="mono">' + fmtMs(j.duration_ms) + '</td>' +
@@ -706,6 +712,10 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
     renderNodes(ov.nodes || []);
     renderCache(cache);
     syncNodeFilter(ov.nodes || []);
+    if (state.view === 'jobs' && Date.now() - state.lastJobsRefreshMs >= 2000) {
+      state.lastJobsRefreshMs = Date.now();
+      fetchJobs();
+    }
   }
 
   function renderNodes(nodes) {
@@ -724,9 +734,16 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
       var poolRows = pools.length
         ? pools.map(function (p) {
             var sp = pct(p.active_slots || 0, p.max_concurrency || 0).toFixed(1);
-            var warm = p.auto_warmup
-              ? '<span class="pill ok"><span class="dot ok"></span>热快照就绪</span>'
-              : '<span class="pill"><span class="dot"></span>按需冷启</span>';
+            var warm;
+            if (p.warmup_ready) {
+              warm = '<span class="pill ok"><span class="dot ok"></span>热快照就绪</span>';
+            } else if (p.auto_warmup && p.warmup_error) {
+              warm = '<span class="pill bad" title="' + esc(p.warmup_error) + '"><span class="dot bad"></span>预热失败(重试中)</span>';
+            } else if (p.auto_warmup) {
+              warm = '<span class="pill warn"><span class="dot warn"></span>预热中</span>';
+            } else {
+              warm = '<span class="pill"><span class="dot"></span>按需冷启</span>';
+            }
             return '<tr>' +
               '<td class="mono">' + esc(p.name) + '</td>' +
               '<td class="mono">' + esc(p.oci_platform || p.platform) + '</td>' +
@@ -792,12 +809,18 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
       return;
     }
     tbody.innerHTML = list.map(function (j) {
+      var errLine = j.last_error
+        ? '<div style="font-size:11.5px;color:var(--bad);margin-top:2px">' + esc(j.last_error) + '</div>'
+        : '';
+      var retryNote = j.retry_count > 0
+        ? '<div style="font-size:11px;color:var(--muted);margin-top:2px">重试 ' + esc(j.retry_count) + ' 次</div>'
+        : '';
       return '<tr class="clickable" data-node="' + esc(j.node_name) + '" data-job="' + esc(j.job_id) + '" data-repo="' + esc(j.repo) + '" data-name="' + esc(j.name) + '">' +
         '<td class="mono">#' + esc(j.job_id) + '</td>' +
-        '<td><div>' + esc(j.repo) + '</div><div style="font-size:12px;color:var(--muted)">' + esc(j.name) + '</div></td>' +
+        '<td><div>' + esc(j.repo) + '</div><div style="font-size:12px;color:var(--muted)">' + esc(j.name) + '</div>' + errLine + '</td>' +
         '<td class="mono">' + esc(j.node_name) + '</td>' +
         '<td class="mono">' + esc(j.pool) + '</td>' +
-        '<td>' + jobStatusBadge(j.status) + '</td>' +
+        '<td>' + jobStatusBadge(j.status) + retryNote + '</td>' +
         '<td class="mono">' + fmtMs(j.queue_ms) + '</td>' +
         '<td class="mono">' + fmtMs(j.vm_boot_ms) + '</td>' +
         '<td class="mono">' + fmtMs(j.duration_ms) + '</td>' +
@@ -880,14 +903,28 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
     };
   }
 
+  function updateConsoleLineCount() {
+    var el = document.getElementById('consoleLineCount');
+    if (state.droppedLogLines > 0) {
+      el.textContent = state.logLines.length + ' 行（已折叠早期 ' + state.droppedLogLines + ' 行）';
+    } else {
+      el.textContent = state.logLines.length + ' 行';
+    }
+  }
+
   function appendConsoleLine(text, cls) {
-    state.logLines.push(text);
     var body = document.getElementById('consoleBody');
+    if (state.logLines.length >= MAX_LOG_LINES) {
+      state.logLines.shift();
+      state.droppedLogLines += 1;
+      if (body.firstChild) body.removeChild(body.firstChild);
+    }
+    state.logLines.push(text);
     var span = document.createElement('span');
     span.className = 'console-line' + (cls ? ' ' + cls : '');
     span.textContent = text;
     body.appendChild(span);
-    document.getElementById('consoleLineCount').textContent = state.logLines.length + ' 行';
+    updateConsoleLineCount();
     if (document.getElementById('autoScrollCheck').checked) {
       body.scrollTop = body.scrollHeight;
     }
@@ -909,6 +946,7 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
     closeDrawer();
     state.activeLog = { node: node, jobId: jobId };
     state.logLines = [];
+    state.droppedLogLines = 0;
     document.getElementById('consoleBody').textContent = '';
     document.getElementById('consoleLineCount').textContent = '0 行';
     document.getElementById('drawerTitle').textContent = '任务 #' + jobId + ' 实时终端';
@@ -945,9 +983,13 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
     });
     es.onerror = function () {
       if (state.logSource === es) {
-        setDrawerPill('bad', '流连接中断');
-        es.close();
-        state.logSource = null;
+        if (es.readyState === EventSource.CLOSED) {
+          setDrawerPill('bad', '流连接已关闭');
+          state.logSource = null;
+        } else {
+          // Let native EventSource auto-reconnect with Last-Event-ID for gapless resume.
+          setDrawerPill('warn', '日志流重连中');
+        }
       }
     };
   }
@@ -1016,6 +1058,7 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
   document.getElementById('drawerCloseBtn').addEventListener('click', closeDrawer);
   document.getElementById('clearLogBtn').addEventListener('click', function () {
     state.logLines = [];
+    state.droppedLogLines = 0;
     document.getElementById('consoleBody').textContent = '';
     document.getElementById('consoleLineCount').textContent = '0 行';
   });

@@ -52,8 +52,8 @@ ENV LANG=en_US.UTF-8 \
     CARGO_HOME=/cache/cargo \
     RUSTUP_HOME=/cache/rustup \
     PUB_CACHE=/cache/pub-cache \
-    GOMODCACHE=/cache/go-mod \
-    GOCACHE=/cache/go-build \
+    GOMODCACHE=/cache/gomod \
+    GOCACHE=/cache/gocache \
     RUNNERKIT_ANDROID=0 \
     PATH="/cache/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 

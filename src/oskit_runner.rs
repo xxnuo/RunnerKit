@@ -1,5 +1,6 @@
 use crate::config::{PoolConfig, PoolPlatform, RuntimePaths};
 use crate::github::QueuedJob;
+use crate::webhook::hmac_sha256;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use futures_util::StreamExt;
@@ -7,7 +8,7 @@ use oskit_client::{
     ContainerCreateRequest, Endpoint, HostConfig, OskitClient, StreamType, VolumeCreateRequest,
     WarmupRequest,
 };
-use sha2::{Digest, Sha256};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,8 @@ pub const POSIX_CACHE_HOOK_PATH: &str = "/tmp/rk-cache-hook.cjs";
 pub const WINDOWS_CACHE_HOOK_PATH: &str = r"C:\Windows\Temp\rk-cache-hook.cjs";
 pub const POSIX_JOB_HOOK_PATH: &str = "/tmp/rk-job-started.sh";
 pub const WINDOWS_JOB_HOOK_PATH: &str = r"C:\Windows\Temp\rk-job-started.cmd";
+pub const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
+const LOG_FLUSH_BATCH_BYTES: usize = 16 * 1024;
 
 /// Zero-dependency CommonJS preload script loaded via `NODE_OPTIONS=--require <path>`.
 /// Restores `ACTIONS_CACHE_URL`, `ACTIONS_RESULTS_URL`, and `ACTIONS_RUNTIME_TOKEN`
@@ -29,9 +32,17 @@ pub const POSIX_JOB_HOOK_SH: &str = "#!/usr/bin/env sh\nif [ -n \"${RUNNERKIT_CA
 
 pub const WINDOWS_JOB_HOOK_CMD: &str = "@echo off\r\nif defined RUNNERKIT_CACHE_URL if defined GITHUB_ENV (\r\n  >>\"%GITHUB_ENV%\" echo RUNNERKIT_CACHE_URL=%RUNNERKIT_CACHE_URL%\r\n)\r\nexit /b 0\r\n";
 
+type LogChannelMap = HashMap<u64, broadcast::Sender<(u64, String)>>;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PoolWarmupState {
+    pub ready: bool,
+    pub last_error: Option<String>,
+}
+
 #[derive(Clone, Default)]
 pub struct LogHub {
-    channels: Arc<Mutex<HashMap<u64, broadcast::Sender<(u64, String)>>>>,
+    channels: Arc<Mutex<LogChannelMap>>,
 }
 
 impl LogHub {
@@ -41,24 +52,33 @@ impl LogHub {
 
     pub fn register(&self, job_id: u64) -> broadcast::Sender<(u64, String)> {
         let (tx, _) = broadcast::channel(1024);
-        self.channels.lock().unwrap().insert(job_id, tx.clone());
+        self.channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(job_id, tx.clone());
         tx
     }
 
     pub fn subscribe(&self, job_id: u64) -> Option<broadcast::Receiver<(u64, String)>> {
         self.channels
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&job_id)
             .map(broadcast::Sender::subscribe)
     }
 
     pub fn finish(&self, job_id: u64) {
-        self.channels.lock().unwrap().remove(&job_id);
+        self.channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job_id);
     }
 
     pub fn is_active(&self, job_id: u64) -> bool {
-        self.channels.lock().unwrap().contains_key(&job_id)
+        self.channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&job_id)
     }
 }
 
@@ -77,6 +97,7 @@ pub struct OskitRunner {
     node_name: String,
     paths: RuntimePaths,
     log_hub: LogHub,
+    cache_auth_secret: Option<Arc<Vec<u8>>>,
 }
 
 impl OskitRunner {
@@ -95,7 +116,18 @@ impl OskitRunner {
             node_name,
             paths,
             log_hub,
+            cache_auth_secret: None,
         })
+    }
+
+    pub fn with_cache_auth_secret(mut self, secret: impl Into<Vec<u8>>) -> Self {
+        let bytes = secret.into();
+        self.cache_auth_secret = if bytes.is_empty() {
+            None
+        } else {
+            Some(Arc::new(bytes))
+        };
+        self
     }
 
     pub fn client(&self) -> &OskitClient {
@@ -157,7 +189,8 @@ impl OskitRunner {
     }
 
     /// Ensures the pool's L1 named block volume exists, and optionally pulls & warms up snapshot.
-    pub async fn prepare_pool(&self, pool: &PoolConfig) -> Result<()> {
+    /// Returns the actual warmup readiness state so callers can report status and schedule retries.
+    pub async fn prepare_pool(&self, pool: &PoolConfig) -> Result<PoolWarmupState> {
         let platform = pool.resolved_platform();
         let vol_req = VolumeCreateRequest::oskit_block(
             &pool.toolchain_volume,
@@ -191,70 +224,89 @@ impl OskitRunner {
                         pool.toolchain_volume
                     );
                 } else {
-                    return Err(err)
-                        .with_context(|| format!("create_volume {} failed", pool.toolchain_volume));
+                    return Err(err).with_context(|| {
+                        format!("create_volume {} failed", pool.toolchain_volume)
+                    });
                 }
             }
         }
 
-        if pool.auto_warmup {
-            let oci_plat = pool.oci_platform();
-            let (from_image, tag) = split_image_ref(&pool.image);
-            match self
-                .client
-                .pull_image(from_image, tag, Some(&oci_plat), None)
-                .await
-            {
-                Ok(mut stream) => {
-                    while let Some(item) = stream.next().await {
-                        if let Ok(progress) = item {
-                            if let Some(err) = progress.error {
-                                tracing::warn!(
-                                    "[pool:{}] pull_image {} error: {}",
-                                    pool.name,
-                                    pool.image,
-                                    err
-                                );
-                                break;
-                            }
+        if !pool.auto_warmup {
+            return Ok(PoolWarmupState {
+                ready: false,
+                last_error: None,
+            });
+        }
+
+        let oci_plat = pool.oci_platform();
+        let (from_image, tag) = split_image_ref(&pool.image);
+        let mut pull_err: Option<String> = None;
+        match self
+            .client
+            .pull_image(from_image, tag, Some(&oci_plat), None)
+            .await
+        {
+            Ok(mut stream) => {
+                while let Some(item) = stream.next().await {
+                    if let Ok(progress) = item {
+                        if let Some(err) = progress.error {
+                            tracing::warn!(
+                                "[pool:{}] pull_image {} error: {}",
+                                pool.name,
+                                pool.image,
+                                err
+                            );
+                            pull_err = Some(format!("pull_image failed: {err}"));
+                            break;
                         }
                     }
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        "[pool:{}] pull_image {} warning: {err}",
-                        pool.name,
-                        pool.image
-                    );
-                }
             }
-
-            let warmup_req = WarmupRequest {
-                image: pool.image.clone(),
-                cpus: Some(pool.cpus),
-                memory_mib: Some(pool.memory_mib),
-                force: false,
-            };
-            match self.client.warmup_snapshot(&warmup_req).await {
-                Ok(resp) => {
-                    tracing::info!(
-                        "[pool:{}] snapshot ready: {} (reused={})",
-                        pool.name,
-                        resp.snapshot_id,
-                        resp.reused
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "[pool:{}] warmup_snapshot {} warning: {err}",
-                        pool.name,
-                        pool.image
-                    );
-                }
+            Err(err) => {
+                tracing::warn!(
+                    "[pool:{}] pull_image {} warning: {err}",
+                    pool.name,
+                    pool.image
+                );
+                pull_err = Some(format!("pull_image failed: {err}"));
             }
         }
 
-        Ok(())
+        let warmup_req = WarmupRequest {
+            image: pool.image.clone(),
+            cpus: Some(pool.cpus),
+            memory_mib: Some(pool.memory_mib),
+            force: false,
+        };
+        match self.client.warmup_snapshot(&warmup_req).await {
+            Ok(resp) => {
+                tracing::info!(
+                    "[pool:{}] snapshot ready: {} (reused={})",
+                    pool.name,
+                    resp.snapshot_id,
+                    resp.reused
+                );
+                Ok(PoolWarmupState {
+                    ready: true,
+                    last_error: None,
+                })
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "[pool:{}] warmup_snapshot {} warning: {err}",
+                    pool.name,
+                    pool.image
+                );
+                let msg = match pull_err {
+                    Some(pe) => format!("{pe}; warmup_snapshot failed: {err}"),
+                    None => format!("warmup_snapshot failed: {err}"),
+                };
+                Ok(PoolWarmupState {
+                    ready: false,
+                    last_error: Some(msg),
+                })
+            }
+        }
     }
 
     pub fn build_container_request(
@@ -280,7 +332,10 @@ impl OskitRunner {
                 env_map.insert(k.clone(), v.clone());
             }
         }
-        let mut env: Vec<String> = env_map.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let mut env: Vec<String> = env_map
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
         env.sort();
 
         let full_cmd = resolve_runner_cmd(pool, jit_config);
@@ -339,7 +394,10 @@ impl OskitRunner {
         F: FnOnce(&str, u64, &str) + Send,
     {
         let start_total = Instant::now();
-        let runtime_token = mint_runtime_jwt();
+        let runtime_token = match self.cache_auth_secret.as_deref() {
+            Some(secret) => mint_runtime_jwt_with_secret(secret),
+            None => mint_runtime_jwt(),
+        };
         let req = self.build_container_request(
             pool,
             job,
@@ -360,7 +418,10 @@ impl OskitRunner {
 
         if let Err(err) = self.client.start_container(&cid).await {
             let _ = self.client.remove_container(&cid, true, false).await;
-            return Err(anyhow!("start_container {cid} failed for job #{}: {err}", job.id));
+            return Err(anyhow!(
+                "start_container {cid} failed for job #{}: {err}",
+                job.id
+            ));
         }
 
         // If the pool overrides `runner_cmd` with a binary/script other than our template
@@ -401,12 +462,17 @@ impl OskitRunner {
         let client_for_logs = self.client.clone();
         let cid_for_logs = cid.clone();
         let log_path_clone = log_path.clone();
-        let log_task = tokio::spawn(async move {
+        let mut log_task = tokio::spawn(async move {
             stream_container_logs(&client_for_logs, &cid_for_logs, &log_path_clone, tx).await;
         });
 
         let wait_res = self.client.wait_container(&cid).await;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), log_task).await;
+        if tokio::time::timeout(std::time::Duration::from_secs(5), &mut log_task)
+            .await
+            .is_err()
+        {
+            log_task.abort();
+        }
         self.log_hub.finish(job.id);
 
         // Always remove ephemeral VM after collecting exit code & logs.
@@ -438,7 +504,8 @@ async fn stream_container_logs(
 ) {
     let Ok(mut file) = tokio::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .write(true)
+        .truncate(true)
         .open(log_path)
         .await
     else {
@@ -452,8 +519,10 @@ async fn stream_container_logs(
         return;
     };
 
-    let mut written_offset = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let mut written_offset = 0u64;
+    let mut unflushed_bytes = 0usize;
     let mut line_buf = String::new();
+
     while let Some(item) = stream.next().await {
         let Ok(frame) = item else {
             break;
@@ -464,29 +533,74 @@ async fn stream_container_logs(
         };
         let chunk = String::from_utf8_lossy(&frame.data);
         line_buf.push_str(&chunk);
+
         while let Some(pos) = line_buf.find('\n') {
             let line = line_buf[..=pos].to_string();
             line_buf.drain(..=pos);
-            let formatted = if prefix.is_empty() {
-                line
-            } else {
-                format!("{prefix}{line}")
-            };
+            let formatted = format_capped_log_line(prefix, &line);
             let _ = file.write_all(formatted.as_bytes()).await;
-            let _ = file.flush().await;
+            unflushed_bytes = unflushed_bytes.saturating_add(formatted.len());
             written_offset = written_offset.saturating_add(formatted.len() as u64);
             let _ = tx.send((written_offset, formatted));
         }
+
+        // Guard against unbounded single-line memory growth (e.g. `\r` progress bar floods).
+        while line_buf.len() > MAX_LOG_LINE_BYTES {
+            let split_at = floor_char_boundary(&line_buf, MAX_LOG_LINE_BYTES);
+            let piece = line_buf[..split_at].to_string();
+            line_buf.drain(..split_at);
+            let formatted = format!("{prefix}{piece} [truncated]\n");
+            let _ = file.write_all(formatted.as_bytes()).await;
+            unflushed_bytes = unflushed_bytes.saturating_add(formatted.len());
+            written_offset = written_offset.saturating_add(formatted.len() as u64);
+            let _ = tx.send((written_offset, formatted));
+        }
+
+        if unflushed_bytes >= LOG_FLUSH_BATCH_BYTES {
+            let _ = file.flush().await;
+            unflushed_bytes = 0;
+        }
     }
+
     if !line_buf.is_empty() {
-        let mut tail = line_buf;
+        let mut tail = format_capped_log_line(prefix_empty(), &line_buf);
         if !tail.ends_with('\n') {
             tail.push('\n');
         }
         let _ = file.write_all(tail.as_bytes()).await;
-        let _ = file.flush().await;
         written_offset = written_offset.saturating_add(tail.len() as u64);
         let _ = tx.send((written_offset, tail));
+    }
+    let _ = file.flush().await;
+}
+
+fn prefix_empty() -> &'static str {
+    ""
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn format_capped_log_line(prefix: &str, line: &str) -> String {
+    let budget = MAX_LOG_LINE_BYTES.saturating_sub(prefix.len());
+    if line.len() <= budget {
+        if prefix.is_empty() {
+            line.to_string()
+        } else {
+            format!("{prefix}{line}")
+        }
+    } else {
+        let cut = floor_char_boundary(line, budget);
+        let slice = line[..cut].trim_end_matches('\n');
+        format!("{prefix}{slice} [truncated]\n")
     }
 }
 
@@ -517,14 +631,14 @@ pub fn merge_node_options(existing: Option<&str>, hook_path: &str) -> String {
 
 /// Mints a valid 3-segment Base64URL HS256 JWT carrying full read/write `ac` cache scope
 /// (`[{"Scope":"*","Permission":3}]`) and `Actions.Results:Read:Write` claims expected by
-/// `@actions/cache` v4 Twirp clients.
-pub fn mint_runtime_jwt() -> String {
+/// `@actions/cache` v4 Twirp clients, signed with the provided shared HMAC secret.
+pub fn mint_runtime_jwt_with_secret(secret: &[u8]) -> String {
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(1_700_000_000);
-    let header_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let header_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
     let payload = serde_json::json!({
         "ac": "[{\"Scope\":\"*\",\"Permission\":3}]",
         "scp": "Actions.Results:Read:Write",
@@ -538,39 +652,16 @@ pub fn mint_runtime_jwt() -> String {
     let payload_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
     let payload_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&payload_bytes);
     let signing_input = format!("{header_b64}.{payload_b64}");
-    let secret = uuid::Uuid::new_v4();
-    let sig = hmac_sha256(secret.as_bytes(), signing_input.as_bytes());
+    let sig = hmac_sha256(secret, signing_input.as_bytes());
     let sig_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig);
     format!("{signing_input}.{sig_b64}")
 }
 
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK_LEN: usize = 64;
-    let mut key_block = [0u8; BLOCK_LEN];
-    if key.len() > BLOCK_LEN {
-        let hashed = Sha256::digest(key);
-        key_block[..32].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; BLOCK_LEN];
-    let mut opad = [0x5cu8; BLOCK_LEN];
-    for i in 0..BLOCK_LEN {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(message);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let digest = outer.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+/// Mints a valid 3-segment Base64URL HS256 JWT with an ephemeral random key (used when cache auth
+/// is disabled or in standalone tests).
+pub fn mint_runtime_jwt() -> String {
+    let secret = uuid::Uuid::new_v4();
+    mint_runtime_jwt_with_secret(secret.as_bytes())
 }
 
 /// Builds a minimal POSIX USTAR tar archive containing the Node cache redirect preload script
@@ -670,10 +761,16 @@ pub fn build_cache_env(
     };
     env.insert("ACTIONS_CACHE_URL".to_string(), normalized_url.clone());
     env.insert("ACTIONS_RESULTS_URL".to_string(), normalized_url.clone());
-    env.insert("ACTIONS_RUNTIME_TOKEN".to_string(), runtime_token.to_string());
+    env.insert(
+        "ACTIONS_RUNTIME_TOKEN".to_string(),
+        runtime_token.to_string(),
+    );
     env.insert("ACTIONS_CACHE_SERVICE_V2".to_string(), "True".to_string());
     env.insert("RUNNERKIT_CACHE_URL".to_string(), normalized_url);
-    env.insert("RUNNERKIT_CACHE_TOKEN".to_string(), runtime_token.to_string());
+    env.insert(
+        "RUNNERKIT_CACHE_TOKEN".to_string(),
+        runtime_token.to_string(),
+    );
     env.insert(
         "ACTIONS_RUNNER_HOOK_JOB_STARTED".to_string(),
         job_hook_path(platform).to_string(),
@@ -696,16 +793,43 @@ pub fn resolve_runner_cmd(pool: &PoolConfig, jit_config: &str) -> Vec<String> {
     }
     match pool.resolved_platform() {
         PoolPlatform::Windows => {
-            let cmd_script = format!(
-                "if not exist \"{hook}\" >\"{hook}\" echo {js}\r\n\
-                 if not exist \"{jhook}\" (>\"{jhook}\" echo @echo off&&>>\"{jhook}\" echo if defined RUNNERKIT_CACHE_URL if defined GITHUB_ENV ^>^>\"%%GITHUB_ENV%%\" echo RUNNERKIT_CACHE_URL=%%RUNNERKIT_CACHE_URL%%&&>>\"{jhook}\" echo exit /b 0)\r\n\
-                 if exist \"C:\\actions-runner\\oskit-runner-entrypoint.cmd\" (\"C:\\actions-runner\\oskit-runner-entrypoint.cmd\" --jitconfig {jit}) else if exist \"C:\\actions-runner\\run.cmd\" (cd /d \"C:\\actions-runner\" && run.cmd --jitconfig {jit}) else (run.cmd --jitconfig {jit})",
+            let js_b64 = base64::engine::general_purpose::STANDARD.encode(CACHE_HOOK_CJS_ONELINE);
+            let jhook_b64 = base64::engine::general_purpose::STANDARD.encode(WINDOWS_JOB_HOOK_CMD);
+            let jit_b64 = base64::engine::general_purpose::STANDARD.encode(jit_config);
+            let ps_script = format!(
+                "$ErrorActionPreference = 'Stop'\n\
+                 $enc = [System.Text.Encoding]::UTF8\n\
+                 $hookPath = '{hook}'\n\
+                 if (-not (Test-Path -LiteralPath $hookPath)) {{\n\
+                   [System.IO.File]::WriteAllBytes($hookPath, [System.Convert]::FromBase64String('{js_b64}'))\n\
+                 }}\n\
+                 $jhookPath = '{jhook}'\n\
+                 if (-not (Test-Path -LiteralPath $jhookPath)) {{\n\
+                   [System.IO.File]::WriteAllBytes($jhookPath, [System.Convert]::FromBase64String('{jhook_b64}'))\n\
+                 }}\n\
+                 $jit = $enc.GetString([System.Convert]::FromBase64String('{jit_b64}'))\n\
+                 if (Test-Path -LiteralPath 'C:\\actions-runner\\oskit-runner-entrypoint.cmd') {{\n\
+                   & 'C:\\actions-runner\\oskit-runner-entrypoint.cmd' --jitconfig $jit\n\
+                 }} elseif (Test-Path -LiteralPath 'C:\\actions-runner\\run.cmd') {{\n\
+                   Set-Location -LiteralPath 'C:\\actions-runner'\n\
+                   & 'C:\\actions-runner\\run.cmd' --jitconfig $jit\n\
+                 }} else {{\n\
+                   & run.cmd --jitconfig $jit\n\
+                 }}\n\
+                 exit $LASTEXITCODE\n",
                 hook = WINDOWS_CACHE_HOOK_PATH,
-                js = CACHE_HOOK_CJS_ONELINE,
                 jhook = WINDOWS_JOB_HOOK_PATH,
-                jit = jit_config,
             );
-            vec!["cmd.exe".to_string(), "/d".to_string(), "/c".to_string(), cmd_script]
+            let encoded = encode_powershell_utf16le_base64(&ps_script);
+            vec![
+                "powershell.exe".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-EncodedCommand".to_string(),
+                encoded,
+            ]
         }
         PoolPlatform::Linux | PoolPlatform::Macos => {
             let sh_script = format!(
@@ -743,6 +867,14 @@ pub fn resolve_runner_cmd(pool: &PoolConfig, jit_config: &str) -> Vec<String> {
             ]
         }
     }
+}
+
+pub fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut utf16_bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(utf16_bytes)
 }
 
 pub fn split_image_ref(image: &str) -> (&str, Option<&str>) {
@@ -844,5 +976,51 @@ mod tests {
         let job_sh = std::fs::read_to_string(tmp.join("rk-job-started.sh")).unwrap();
         assert!(job_sh.contains("GITHUB_ENV"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_runner_cmd_uses_powershell_encoded_command_and_preserves_special_chars() {
+        let pool = PoolConfig {
+            name: "win-msvc".into(),
+            platform: Some(PoolPlatform::Windows),
+            image: "oskit/rk-windows-amd64:latest".into(),
+            labels: vec!["self-hosted".into(), "windows".into()],
+            cpus: 4,
+            memory_mib: 4096,
+            disk_gb: None,
+            max_concurrency: 1,
+            toolchain_volume: "vol".into(),
+            toolchain_size_gb: 64,
+            runner_cmd: None,
+            env: HashMap::new(),
+            auto_warmup: false,
+        };
+        let tricky_jit = "eyJ0b2tlbiI6ImEmYnxjXCJkJ2UiLCJubCI6ImExXG5iMiJ9==";
+        let cmd = resolve_runner_cmd(&pool, tricky_jit);
+        assert_eq!(cmd[0], "powershell.exe");
+        assert!(cmd.contains(&"-EncodedCommand".to_string()));
+        let b64 = cmd.last().unwrap();
+        let raw_utf16 = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        assert_eq!(raw_utf16.len() % 2, 0);
+        let units: Vec<u16> = raw_utf16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let decoded = String::from_utf16(&units).unwrap();
+        let expected_jit_b64 = base64::engine::general_purpose::STANDARD.encode(tricky_jit);
+        assert!(decoded.contains(&expected_jit_b64));
+        assert!(decoded.contains("oskit-runner-entrypoint.cmd"));
+    }
+
+    #[test]
+    fn log_line_cap_truncates_oversized_lines_safely() {
+        let huge = "x".repeat(MAX_LOG_LINE_BYTES + 1024);
+        let capped = format_capped_log_line("[stderr] ", &huge);
+        assert!(capped.ends_with(" [truncated]\n"));
+        assert!(capped.len() <= MAX_LOG_LINE_BYTES + 32);
     }
 }

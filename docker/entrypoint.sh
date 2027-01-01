@@ -2,9 +2,9 @@
 set -euo pipefail
 
 mkdir -p /cache/toolcache /cache/cargo /cache/rustup /cache/pub-cache \
-         /cache/gradle /cache/go-mod /cache/go-build /cache/android-sdk
+         /cache/gradle /cache/gomod /cache/gocache /cache/android-sdk
 chown runner:runner /cache /cache/toolcache /cache/cargo /cache/rustup \
-      /cache/pub-cache /cache/gradle /cache/go-mod /cache/go-build /cache/android-sdk
+      /cache/pub-cache /cache/gradle /cache/gomod /cache/gocache /cache/android-sdk
 
 if [ "${RUNNERKIT_ANDROID:-0}" = "1" ] && [ -d /opt/android-sdk-seed ] && [ ! -d /cache/android-sdk/cmdline-tools/latest ]; then
   cp -a /opt/android-sdk-seed/. /cache/android-sdk/
@@ -26,4 +26,5 @@ JIT="$RUNNER_JIT_CONFIG"
 unset RUNNER_JIT_CONFIG
 
 cd /actions-runner
-exec su -p -s /bin/bash runner -c "exec /actions-runner/run.sh --jitconfig \"$JIT\""
+export HOME=/home/runner
+exec su -p -s /bin/bash runner -- -c 'export HOME=/home/runner; exec /actions-runner/run.sh --jitconfig "$1"' _ "$JIT"

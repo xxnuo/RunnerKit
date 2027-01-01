@@ -1,9 +1,9 @@
 use crate::github::QueuedJob;
 use anyhow::{Context, Result};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,6 +18,7 @@ const META_BYTES_SERVED: &str = "bytes_served";
 const META_BYTES_STORED: &str = "bytes_stored";
 
 pub const MAX_TRANSIENT_RETRIES: u32 = 3;
+pub const DEFAULT_MAX_RETAINED_JOBS: usize = 2000;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -83,7 +84,7 @@ pub struct JobCounts {
 
 #[derive(Debug, Clone)]
 pub enum ClaimDecision {
-    Claimed(JobRecord),
+    Claimed(Box<JobRecord>),
     AlreadyActive,
     AlreadyConsumed,
     InBackoff { next_retry_at_ms: i64 },
@@ -115,6 +116,8 @@ pub struct CacheMetrics {
 pub struct StateDb {
     db: Arc<Database>,
     active_claims: Arc<Mutex<HashSet<u64>>>,
+    max_retained_jobs: usize,
+    job_logs_dir: Option<PathBuf>,
 }
 
 impl StateDb {
@@ -139,7 +142,19 @@ impl StateDb {
         Ok(Self {
             db: Arc::new(db),
             active_claims: Arc::new(Mutex::new(HashSet::new())),
+            max_retained_jobs: DEFAULT_MAX_RETAINED_JOBS,
+            job_logs_dir: None,
         })
+    }
+
+    pub fn with_job_retention(
+        mut self,
+        max_retained_jobs: usize,
+        job_logs_dir: Option<PathBuf>,
+    ) -> Self {
+        self.max_retained_jobs = max_retained_jobs.max(1);
+        self.job_logs_dir = job_logs_dir;
+        self
     }
 
     pub fn try_claim_job(
@@ -149,7 +164,7 @@ impl StateDb {
         ts_ms: i64,
     ) -> Result<ClaimDecision> {
         {
-            let mut active = self.active_claims.lock().unwrap();
+            let mut active = self.active_claims.lock().unwrap_or_else(|e| e.into_inner());
             if active.contains(&job.id) {
                 return Ok(ClaimDecision::AlreadyActive);
             }
@@ -160,11 +175,17 @@ impl StateDb {
         match res {
             Ok(ClaimDecision::Claimed(rec)) => Ok(ClaimDecision::Claimed(rec)),
             Ok(other) => {
-                self.active_claims.lock().unwrap().remove(&job.id);
+                self.active_claims
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&job.id);
                 Ok(other)
             }
             Err(err) => {
-                self.active_claims.lock().unwrap().remove(&job.id);
+                self.active_claims
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&job.id);
                 Err(err)
             }
         }
@@ -194,13 +215,15 @@ impl StateDb {
                     } if ts_ms < *next_retry_at_ms => ClaimDecision::InBackoff {
                         next_retry_at_ms: *next_retry_at_ms,
                     },
-                    JobState::Queued | JobState::SlotOrBudgetFull | JobState::TransientRetry { .. } => {
+                    JobState::Queued
+                    | JobState::SlotOrBudgetFull
+                    | JobState::TransientRetry { .. } => {
                         rec.pool = pool_name.to_string();
                         rec.state = JobState::Queued;
                         rec.next_retry_at_ms = None;
                         let json = serde_json::to_string(&rec)?;
                         table.insert(job.id, json.as_str())?;
-                        ClaimDecision::Claimed(rec)
+                        ClaimDecision::Claimed(Box::new(rec))
                     }
                 }
             } else {
@@ -229,7 +252,7 @@ impl StateDb {
                 };
                 let json = serde_json::to_string(&rec)?;
                 table.insert(job.id, json.as_str())?;
-                ClaimDecision::Claimed(rec)
+                ClaimDecision::Claimed(Box::new(rec))
             }
         };
         wtx.commit()?;
@@ -238,7 +261,10 @@ impl StateDb {
 
     /// Release claim lock when slot/CPU/RAM budget is exhausted; NO cooldown is applied.
     pub fn release_slot_full(&self, job_id: u64) -> Result<()> {
-        self.active_claims.lock().unwrap().remove(&job_id);
+        self.active_claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job_id);
         self.update_job(job_id, |rec| {
             rec.state = JobState::SlotOrBudgetFull;
             rec.next_retry_at_ms = None;
@@ -247,7 +273,10 @@ impl StateDb {
 
     /// Record a transient pre-JIT error with exponential backoff (5s -> 15s -> 45s, max 3).
     pub fn record_transient_error(&self, job_id: u64, err_msg: String, ts_ms: i64) -> Result<bool> {
-        self.active_claims.lock().unwrap().remove(&job_id);
+        self.active_claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job_id);
         let mut will_retry = false;
         self.update_job(job_id, |rec| {
             rec.retry_count = rec.retry_count.saturating_add(1);
@@ -304,7 +333,10 @@ impl StateDb {
         error: Option<String>,
         ts_ms: i64,
     ) -> Result<()> {
-        self.active_claims.lock().unwrap().remove(&job_id);
+        self.active_claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job_id);
         self.update_job(job_id, |rec| {
             rec.state = if exit_code == Some(0) && error.is_none() {
                 JobState::Completed
@@ -317,11 +349,66 @@ impl StateDb {
             if error.is_some() {
                 rec.last_error = error;
             }
-        })
+        })?;
+        let _ = self.prune_old_jobs(self.max_retained_jobs, self.job_logs_dir.as_deref());
+        Ok(())
     }
 
     pub fn release_claim(&self, job_id: u64) {
-        self.active_claims.lock().unwrap().remove(&job_id);
+        self.active_claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job_id);
+    }
+
+    /// Removes oldest completed/failed job records (and their log files) when the total
+    /// stored job count exceeds `max_retained`. Active/queued/retrying jobs are never evicted.
+    pub fn prune_old_jobs(
+        &self,
+        max_retained: usize,
+        job_logs_dir: Option<&Path>,
+    ) -> Result<usize> {
+        let max_retained = max_retained.max(1);
+        let wtx = self.db.begin_write()?;
+        let mut logs_to_delete: Vec<PathBuf> = Vec::new();
+        let removed_count = {
+            let mut table = wtx.open_table(TABLE_JOBS)?;
+            let total = table.len()? as usize;
+            if total <= max_retained {
+                0
+            } else {
+                let excess = total - max_retained;
+                let mut terminal: Vec<(i64, u64, Option<String>)> = Vec::new();
+                for item in table.iter()? {
+                    let (k, v) = item?;
+                    if let Ok(rec) = serde_json::from_str::<JobRecord>(v.value()) {
+                        if matches!(rec.state, JobState::Completed | JobState::Failed) {
+                            let sort_ts = rec.finished_at_ms.unwrap_or(rec.discovered_at_ms);
+                            terminal.push((sort_ts, k.value(), rec.log_path));
+                        }
+                    }
+                }
+                terminal.sort_by_key(|(ts, id, _)| (*ts, *id));
+                let mut removed = 0usize;
+                for (_, jid, log_path) in terminal.into_iter().take(excess) {
+                    if table.remove(jid)?.is_some() {
+                        removed += 1;
+                        if let Some(lp) = log_path {
+                            logs_to_delete.push(PathBuf::from(lp));
+                        }
+                        if let Some(dir) = job_logs_dir {
+                            logs_to_delete.push(dir.join(format!("{jid}.log")));
+                        }
+                    }
+                }
+                removed
+            }
+        };
+        wtx.commit()?;
+        for path in logs_to_delete {
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(removed_count)
     }
 
     fn update_job(&self, job_id: u64, f: impl FnOnce(&mut JobRecord)) -> Result<()> {
@@ -429,7 +516,10 @@ impl StateDb {
         let wtx = self.db.begin_write()?;
         let id = {
             let mut meta = wtx.open_table(TABLE_CACHE_META)?;
-            let current = meta.get(META_NEXT_CACHE_ID)?.map(|g| g.value()).unwrap_or(1);
+            let current = meta
+                .get(META_NEXT_CACHE_ID)?
+                .map(|g| g.value())
+                .unwrap_or(1);
             meta.insert(META_NEXT_CACHE_ID, current.saturating_add(1))?;
             current
         };
@@ -674,6 +764,54 @@ mod tests {
             db.try_claim_job(&job, "p1", t0 + 500_000).unwrap(),
             ClaimDecision::AlreadyConsumed
         ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prune_old_jobs_evicts_oldest_terminal_and_cleans_logs() {
+        let (db, dir) = test_db("prune-jobs");
+        let logs_dir = dir.join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let db = db.with_job_retention(3, Some(logs_dir.clone()));
+
+        for id in 1..=5u64 {
+            let job = sample_job(id);
+            let ts = 1_000 * id as i64;
+            let log_file = logs_dir.join(format!("{id}.log"));
+            std::fs::write(&log_file, format!("log-{id}\n")).unwrap();
+            db.try_claim_job(&job, "p1", ts).unwrap();
+            db.mark_jit_issued(id, &format!("rk-{id}"), ts + 10)
+                .unwrap();
+            db.mark_vm_started(
+                id,
+                &format!("vm-{id}"),
+                50,
+                &log_file.to_string_lossy(),
+                ts + 20,
+            )
+            .unwrap();
+            if id <= 4 {
+                db.mark_finished(id, Some(0), 100, None, ts + 100).unwrap();
+            }
+        }
+        // Job 5 is still Running; jobs 1..=4 completed -> retaining 3 jobs keeps 5 (Running), 4, 3;
+        // oldest completed jobs 1 & 2 and their logs must be pruned!
+        let removed = db.prune_old_jobs(3, Some(&logs_dir)).unwrap();
+        let remaining = db.list_jobs(10).unwrap();
+        assert_eq!(
+            remaining.len(),
+            3,
+            "removed={removed}, remaining={remaining:?}"
+        );
+        assert!(db.get_job(1).unwrap().is_none());
+        assert!(db.get_job(2).unwrap().is_none());
+        assert!(db.get_job(3).unwrap().is_some());
+        assert!(db.get_job(4).unwrap().is_some());
+        assert!(db.get_job(5).unwrap().is_some());
+        assert!(!logs_dir.join("1.log").exists());
+        assert!(!logs_dir.join("2.log").exists());
+        assert!(logs_dir.join("5.log").exists());
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

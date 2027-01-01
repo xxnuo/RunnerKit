@@ -1,4 +1,6 @@
+use crate::oskit_runner::mint_runtime_jwt_with_secret;
 use crate::statedb::{now_ms, CacheEntryRecord, StateDb};
+use crate::webhook::{constant_time_eq, hmac_sha256};
 use anyhow::Result;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -6,16 +8,29 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
-use futures_util::stream;
+use base64::Engine as _;
+use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::SeekFrom;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::watch;
 
 const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Maximum body size accepted by JSON / Protobuf / XML metadata endpoints.
+pub const MAX_META_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum single chunk or direct PUT blob body size (128 MiB).
+pub const MAX_CHUNK_BODY_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum concurrent in-flight pending uploads tracked in memory.
+pub const MAX_PENDING_UPLOADS: usize = 1024;
+/// Time-to-live for abandoned staging uploads before background GC reclaims them (1 hour).
+pub const PENDING_UPLOAD_TTL_MS: i64 = 3_600_000;
+const SAS_URL_TTL_SECS: u64 = 3600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheStatus {
@@ -44,6 +59,7 @@ struct PendingV1 {
     version: String,
     staging_path: PathBuf,
     write_lock: Arc<tokio::sync::Mutex<()>>,
+    last_activity_ms: i64,
 }
 
 struct PendingV2 {
@@ -53,6 +69,9 @@ struct PendingV2 {
     version: String,
     blocks_dir: PathBuf,
     assembled_path: PathBuf,
+    assembled: bool,
+    assembled_size: u64,
+    last_activity_ms: i64,
 }
 
 #[derive(Clone)]
@@ -62,35 +81,98 @@ pub struct CacheServerState {
     staging_dir: PathBuf,
     max_bytes: u64,
     fallback_base_url: String,
+    auth_secret: Option<Arc<Vec<u8>>>,
     pending_v1: Arc<Mutex<HashMap<u64, PendingV1>>>,
     pending_v2: Arc<Mutex<HashMap<String, PendingV2>>>,
+    prune_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CacheServerState {
+    /// Creates a cache server state without authentication (for backward-compatible unit tests
+    /// and offline cache inspection/pruning). Daemon startup uses [`Self::new_with_auth`].
     pub fn new(
         db: StateDb,
         root_dir: PathBuf,
         max_gb: u64,
         fallback_base_url: String,
     ) -> Result<Self> {
+        Self::new_without_auth(db, root_dir, max_gb, fallback_base_url)
+    }
+
+    pub fn new_without_auth(
+        db: StateDb,
+        root_dir: PathBuf,
+        max_gb: u64,
+        fallback_base_url: String,
+    ) -> Result<Self> {
+        Self::new_inner(db, root_dir, max_gb, fallback_base_url, None)
+    }
+
+    pub fn new_with_auth(
+        db: StateDb,
+        root_dir: PathBuf,
+        max_gb: u64,
+        fallback_base_url: String,
+        secret: impl Into<Vec<u8>>,
+    ) -> Result<Self> {
+        let bytes = secret.into();
+        let auth_secret = if bytes.is_empty() {
+            None
+        } else {
+            Some(Arc::new(bytes))
+        };
+        Self::new_inner(db, root_dir, max_gb, fallback_base_url, auth_secret)
+    }
+
+    fn new_inner(
+        db: StateDb,
+        root_dir: PathBuf,
+        max_gb: u64,
+        fallback_base_url: String,
+        auth_secret: Option<Arc<Vec<u8>>>,
+    ) -> Result<Self> {
         let blobs_dir = root_dir.join("blobs");
         let staging_dir = root_dir.join("staging");
         std::fs::create_dir_all(&blobs_dir)?;
         std::fs::create_dir_all(&staging_dir)?;
+        clear_staging_dir(&staging_dir);
         Ok(Self {
             db,
             root_dir,
             staging_dir,
             max_bytes: max_gb.saturating_mul(GIB),
             fallback_base_url: fallback_base_url.trim_end_matches('/').to_string(),
+            auth_secret,
             pending_v1: Arc::new(Mutex::new(HashMap::new())),
             pending_v2: Arc::new(Mutex::new(HashMap::new())),
+            prune_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
         self.max_bytes = max_bytes;
         self
+    }
+
+    pub fn with_auth_secret(mut self, secret: impl Into<Vec<u8>>) -> Self {
+        let bytes = secret.into();
+        self.auth_secret = if bytes.is_empty() {
+            None
+        } else {
+            Some(Arc::new(bytes))
+        };
+        self
+    }
+
+    pub fn auth_enabled(&self) -> bool {
+        self.auth_secret.is_some()
+    }
+
+    /// Mints a valid 3-segment HS256 JWT signed by this server's shared HMAC secret.
+    pub fn mint_jwt(&self) -> Option<String> {
+        self.auth_secret
+            .as_deref()
+            .map(|s| mint_runtime_jwt_with_secret(s))
     }
 
     pub fn status(&self) -> Result<CacheStatus> {
@@ -115,8 +197,84 @@ impl CacheServerState {
         })
     }
 
+    /// Reclaims abandoned pending uploads whose last activity is older than `ttl_ms`.
+    pub async fn gc_expired_pending(&self, ttl_ms: i64) -> usize {
+        let cutoff = now_ms().saturating_sub(ttl_ms.max(0));
+        let mut stale_files: Vec<PathBuf> = Vec::new();
+        let mut stale_dirs: Vec<PathBuf> = Vec::new();
+        let mut removed = 0usize;
+
+        {
+            let mut v1 = self.pending_v1.lock().unwrap_or_else(|e| e.into_inner());
+            let expired_ids: Vec<u64> = v1
+                .iter()
+                .filter(|(_, p)| p.last_activity_ms <= cutoff)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in expired_ids {
+                if let Some(p) = v1.remove(&id) {
+                    stale_files.push(p.staging_path);
+                    removed += 1;
+                }
+            }
+        }
+
+        {
+            let mut v2 = self.pending_v2.lock().unwrap_or_else(|e| e.into_inner());
+            let expired_ids: Vec<String> = v2
+                .iter()
+                .filter(|(_, p)| p.last_activity_ms <= cutoff)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in expired_ids {
+                if let Some(p) = v2.remove(&id) {
+                    stale_files.push(p.assembled_path);
+                    stale_dirs.push(p.blocks_dir);
+                    removed += 1;
+                }
+            }
+        }
+
+        for f in stale_files {
+            let _ = tokio::fs::remove_file(f).await;
+        }
+        for d in stale_dirs {
+            let _ = tokio::fs::remove_dir_all(d).await;
+        }
+        removed
+    }
+
+    /// Spawns a background task that periodically cleans up expired staging uploads (1h TTL).
+    pub fn spawn_background_gc(&self, mut shutdown_rx: watch::Receiver<bool>) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(300));
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let cleaned = state.gc_expired_pending(PENDING_UPLOAD_TTL_MS).await;
+                        if cleaned > 0 {
+                            tracing::info!(
+                                "cache staging GC reclaimed {cleaned} abandoned upload(s)"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Evicts least-recently-used cache entries until total size fits within `target_bytes`.
+    /// Serialized by an async mutex and only deletes index entries when blob removal succeeds
+    /// or the file is already absent (`NotFound`).
     pub async fn prune_to_bytes(&self, target_bytes: u64) -> Result<CachePruneResult> {
+        let _prune_guard = self.prune_lock.lock().await;
         let mut entries = self.db.list_cache_entries()?;
         let mut total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
         if total_bytes <= target_bytes {
@@ -139,7 +297,17 @@ impl CacheServerState {
                 break;
             }
             let full_path = self.root_dir.join(&entry.rel_path);
-            let _ = tokio::fs::remove_file(&full_path).await;
+            match tokio::fs::remove_file(&full_path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    tracing::warn!(
+                        "failed to remove cache blob {} during LRU prune ({err}); keeping index entry",
+                        full_path.display()
+                    );
+                    continue;
+                }
+            }
             let _ = self.db.remove_cache_entry(&entry.entry_id)?;
             total_bytes = total_bytes.saturating_sub(entry.size_bytes);
             freed_bytes = freed_bytes.saturating_add(entry.size_bytes);
@@ -158,12 +326,207 @@ impl CacheServerState {
     fn base_url(&self, headers: &HeaderMap) -> String {
         if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
             let trimmed = host.trim();
-            if !trimmed.is_empty() {
+            if is_valid_host_header(trimmed) {
                 return format!("http://{trimmed}");
             }
         }
         self.fallback_base_url.clone()
     }
+
+    fn verify_api_auth(&self, headers: &HeaderMap) -> bool {
+        let Some(secret) = self.auth_secret.as_deref() else {
+            return true;
+        };
+        let Some(token) = extract_bearer_token(headers) else {
+            return false;
+        };
+        verify_hs256_jwt(secret, token)
+    }
+
+    fn verify_blob_auth(
+        &self,
+        headers: &HeaderMap,
+        raw_query: Option<&str>,
+        id: &str,
+        scope: &str,
+    ) -> bool {
+        let Some(secret) = self.auth_secret.as_deref() else {
+            return true;
+        };
+        if let Some(token) = extract_bearer_token(headers) {
+            if verify_hs256_jwt(secret, token) {
+                return true;
+            }
+        }
+        let Some(query) = raw_query else {
+            return false;
+        };
+        let mut exp_str: Option<String> = None;
+        let mut sig_str: Option<String> = None;
+        for (k, v) in iter_query_pairs_lenient(query) {
+            match k {
+                "exp" => exp_str = Some(v),
+                "sig" => sig_str = Some(v),
+                _ => {}
+            }
+        }
+        let (Some(exp_s), Some(sig_s)) = (exp_str, sig_str) else {
+            return false;
+        };
+        let Ok(exp) = exp_s.parse::<u64>() else {
+            return false;
+        };
+        let now = now_secs();
+        if exp < now {
+            return false;
+        }
+        let Ok(provided) = hex::decode(sig_s.trim()) else {
+            return false;
+        };
+        if provided.len() != 32 {
+            return false;
+        }
+        let expected = hmac_sha256(secret, format!("{scope}:{id}:{exp}").as_bytes());
+        constant_time_eq(&expected, &provided)
+    }
+
+    fn sign_blob_url(&self, base: &str, prefix: &str, id: &str, scope: &str) -> String {
+        let plain = format!("{base}{prefix}/{id}");
+        let Some(secret) = self.auth_secret.as_deref() else {
+            return plain;
+        };
+        let exp = now_secs().saturating_add(SAS_URL_TTL_SECS);
+        let sig = hex::encode(hmac_sha256(
+            secret,
+            format!("{scope}:{id}:{exp}").as_bytes(),
+        ));
+        format!("{plain}?exp={exp}&sig={sig}")
+    }
+}
+
+fn clear_staging_dir(staging_dir: &FsPath) {
+    let Ok(entries) = std::fs::read_dir(staging_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_valid_host_header(host: &str) -> bool {
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    if host.contains('/')
+        || host.contains('\\')
+        || host.contains('@')
+        || host.contains('?')
+        || host.contains('#')
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    host.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    if raw.len() > 7 && raw[..7].eq_ignore_ascii_case("bearer ") {
+        let tok = raw[7..].trim();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+/// Verifies a 3-segment Base64URL HS256 JWT signed with `secret`.
+pub fn verify_hs256_jwt(secret: &[u8], token: &str) -> bool {
+    let mut parts = token.split('.');
+    let (Some(hdr_b64), Some(pay_b64), Some(sig_b64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(provided_sig) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(sig_b64) else {
+        return false;
+    };
+    if provided_sig.len() != 32 {
+        return false;
+    }
+    let signing_input = format!("{hdr_b64}.{pay_b64}");
+    let expected_sig = hmac_sha256(secret, signing_input.as_bytes());
+    if !constant_time_eq(&expected_sig, &provided_sig) {
+        return false;
+    }
+
+    let Ok(hdr_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(hdr_b64) else {
+        return false;
+    };
+    let Ok(hdr) = serde_json::from_slice::<serde_json::Value>(&hdr_bytes) else {
+        return false;
+    };
+    if hdr.get("alg").and_then(|v| v.as_str()) != Some("HS256") {
+        return false;
+    }
+
+    let Ok(pay_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(pay_b64) else {
+        return false;
+    };
+    let Ok(pay) = serde_json::from_slice::<serde_json::Value>(&pay_bytes) else {
+        return false;
+    };
+    let now = now_secs();
+    let Some(exp) = pay.get("exp").and_then(|v| v.as_u64()) else {
+        return false;
+    };
+    if exp <= now {
+        return false;
+    }
+    if let Some(nbf) = pay.get("nbf").and_then(|v| v.as_u64()) {
+        if nbf > now.saturating_add(60) {
+            return false;
+        }
+    }
+    true
+}
+
+fn unauthorized_response(twirp: bool) -> Response {
+    if twirp {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "code": "unauthenticated",
+                "msg": "missing or invalid cache authorization token",
+            })),
+        )
+            .into_response()
+    } else {
+        (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+    }
+}
+
+async fn read_limited_body(body: Body, max_bytes: usize) -> std::result::Result<Bytes, Response> {
+    axum::body::to_bytes(body, max_bytes).await.map_err(|_| {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body exceeds limit of {max_bytes} bytes"),
+        )
+            .into_response()
+    })
 }
 
 pub fn cache_router(state: CacheServerState) -> Router {
@@ -209,12 +572,10 @@ pub fn cache_router(state: CacheServerState) -> Router {
             post(v2_finalize_entry),
         )
         // Local Azure-compatible blob upload/download endpoints
-        .route(
-            "/_blobs/{id}",
-            put(blob_put).get(blob_get).head(blob_head),
-        )
+        .route("/_blobs/{id}", put(blob_put).get(blob_get).head(blob_head))
         // Fallback normalizes duplicate slashes (`//twirp/...`, `//_apis/...`) and optional URL path prefixes.
         .fallback(fallback_normalized_dispatch)
+        // Individual handlers enforce explicit per-route limits (2 MiB metadata, 128 MiB streaming upload).
         .layer(DefaultBodyLimit::disable())
         .with_state(state)
 }
@@ -247,7 +608,7 @@ async fn fallback_normalized_dispatch(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let norm = normalize_request_path(uri.path());
 
@@ -257,7 +618,9 @@ async fn fallback_normalized_dispatch(
         if let Some(pos) = norm.rfind(TWIRP_SVC) {
             let rpc = &norm[pos + TWIRP_SVC.len()..];
             return match rpc {
-                "GetCacheEntryDownloadURL" => v2_get_download_url(State(state), headers, body).await,
+                "GetCacheEntryDownloadURL" => {
+                    v2_get_download_url(State(state), headers, body).await
+                }
                 "CreateCacheEntry" => v2_create_entry(State(state), headers, body).await,
                 "FinalizeCacheEntryUpload" => v2_finalize_entry(State(state), headers, body).await,
                 _ => StatusCode::NOT_FOUND.into_response(),
@@ -274,10 +637,7 @@ async fn fallback_normalized_dispatch(
             return v1_find_cache(State(state), headers, Query(q)).await;
         }
         if sub == "caches" && method == Method::POST {
-            return match serde_json::from_slice::<V1ReserveReq>(&body) {
-                Ok(req) => v1_reserve_cache(State(state), Json(req)).await,
-                Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
-            };
+            return v1_reserve_cache(State(state), headers, body).await;
         }
         if let Some(id_str) = sub.strip_prefix("caches/") {
             if let Ok(id) = id_str.parse::<u64>() {
@@ -285,20 +645,17 @@ async fn fallback_normalized_dispatch(
                     return v1_upload_chunk(State(state), Path(id), headers, body).await;
                 }
                 if method == Method::POST {
-                    return match serde_json::from_slice::<V1CommitReq>(&body) {
-                        Ok(req) => v1_commit_cache(State(state), Path(id), Json(req)).await,
-                        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
-                    };
+                    return v1_commit_cache(State(state), Path(id), headers, body).await;
                 }
             }
         }
         if let Some(id_str) = sub.strip_prefix("artifacts/") {
             if !id_str.is_empty() && !id_str.contains('/') {
                 if method == Method::HEAD {
-                    return serve_blob(&state, id_str, true, &headers).await;
+                    return serve_blob(&state, id_str, true, &headers, uri.query()).await;
                 }
                 if method == Method::GET {
-                    return serve_blob(&state, id_str, false, &headers).await;
+                    return serve_blob(&state, id_str, false, &headers, uri.query()).await;
                 }
             }
         }
@@ -310,24 +667,31 @@ async fn fallback_normalized_dispatch(
         let id_str = &norm[pos + BLOB_PREFIX.len()..];
         if !id_str.is_empty() && !id_str.contains('/') {
             if method == Method::PUT {
-                let q = parse_blob_put_query_str(uri.query().unwrap_or(""));
-                return blob_put(State(state), Path(id_str.to_string()), Query(q), body).await;
+                return blob_put(State(state), Path(id_str.to_string()), uri, headers, body).await;
             }
             if method == Method::HEAD {
-                return serve_blob(&state, id_str, true, &headers).await;
+                return serve_blob(&state, id_str, true, &headers, uri.query()).await;
             }
             if method == Method::GET {
-                return serve_blob(&state, id_str, false, &headers).await;
+                return serve_blob(&state, id_str, false, &headers, uri.query()).await;
             }
         }
     }
 
+    // Unrecognized paths immediately return 404 without reading the request body.
     StatusCode::NOT_FOUND.into_response()
 }
 
 // ---------------------------------------------------------------------------
-// v1 REST handlers
+// Query parsing helpers (lenient against `?` appended to signed query URLs)
 // ---------------------------------------------------------------------------
+
+fn iter_query_pairs_lenient(raw: &str) -> impl Iterator<Item = (&str, String)> {
+    raw.split(['&', '?']).filter(|s| !s.is_empty()).map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (k, percent_decode(v))
+    })
+}
 
 #[derive(Default, Deserialize)]
 struct V1FindQuery {
@@ -341,9 +705,7 @@ struct V1FindQuery {
 
 fn parse_v1_find_query_str(raw: &str) -> V1FindQuery {
     let mut out = V1FindQuery::default();
-    for pair in raw.split('&').filter(|s| !s.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let decoded = percent_decode(v);
+    for (k, decoded) in iter_query_pairs_lenient(raw) {
         match k {
             "keys" => out.keys = Some(decoded),
             "key" => out.key = Some(decoded),
@@ -354,12 +716,15 @@ fn parse_v1_find_query_str(raw: &str) -> V1FindQuery {
     out
 }
 
+struct BlobPutQuery {
+    comp: Option<String>,
+    blockid: Option<String>,
+}
+
 fn parse_blob_put_query_str(raw: &str) -> BlobPutQuery {
     let mut comp = None;
     let mut blockid = None;
-    for pair in raw.split('&').filter(|s| !s.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let decoded = percent_decode(v);
+    for (k, decoded) in iter_query_pairs_lenient(raw) {
         match k {
             "comp" => comp = Some(decoded),
             "blockid" => blockid = Some(decoded),
@@ -400,11 +765,18 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v1 REST handlers
+// ---------------------------------------------------------------------------
+
 async fn v1_find_cache(
     State(state): State<CacheServerState>,
     headers: HeaderMap,
     Query(q): Query<V1FindQuery>,
 ) -> Response {
+    if !state.verify_api_auth(&headers) {
+        return unauthorized_response(false);
+    }
     let Some(raw_keys) = q.keys else {
         // Diagnostics list endpoint: `GET /_apis/artifactcache/caches?key=...`
         if q.key.is_some() {
@@ -433,7 +805,12 @@ async fn v1_find_cache(
         }
     };
     let base = state.base_url(&headers);
-    let archive_location = format!("{base}/_apis/artifactcache/artifacts/{}", hit.cache_id);
+    let archive_location = state.sign_blob_url(
+        &base,
+        "/_apis/artifactcache/artifacts",
+        &hit.cache_id.to_string(),
+        "download",
+    );
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -454,8 +831,35 @@ struct V1ReserveReq {
 
 async fn v1_reserve_cache(
     State(state): State<CacheServerState>,
-    Json(req): Json<V1ReserveReq>,
+    headers: HeaderMap,
+    body: Body,
 ) -> Response {
+    if !state.verify_api_auth(&headers) {
+        return unauthorized_response(false);
+    }
+    let bytes = match read_limited_body(body, MAX_META_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let req: V1ReserveReq = match serde_json::from_slice(&bytes) {
+        Ok(r) => r,
+        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    };
+
+    if state
+        .pending_v1
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+        >= MAX_PENDING_UPLOADS
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent pending v1 cache uploads",
+        )
+            .into_response();
+    }
+
     let cache_id = match state.db.next_cache_id() {
         Ok(id) => id,
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
@@ -464,34 +868,47 @@ async fn v1_reserve_cache(
     if let Err(err) = tokio::fs::File::create(&staging_path).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
-    state.pending_v1.lock().unwrap().insert(
-        cache_id,
-        PendingV1 {
-            key: req.key,
-            version: req.version,
-            staging_path,
-            write_lock: Arc::new(tokio::sync::Mutex::new(())),
-        },
-    );
-    (StatusCode::OK, Json(serde_json::json!({ "cacheId": cache_id }))).into_response()
+    state
+        .pending_v1
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            cache_id,
+            PendingV1 {
+                key: req.key,
+                version: req.version,
+                staging_path,
+                write_lock: Arc::new(tokio::sync::Mutex::new(())),
+                last_activity_ms: now_ms(),
+            },
+        );
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "cacheId": cache_id })),
+    )
+        .into_response()
 }
 
 async fn v1_upload_chunk(
     State(state): State<CacheServerState>,
     Path(id): Path<u64>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
+    if !state.verify_api_auth(&headers) {
+        return unauthorized_response(false);
+    }
     let (staging_path, write_lock) = {
-        let guard = state.pending_v1.lock().unwrap();
-        let Some(p) = guard.get(&id) else {
+        let mut guard = state.pending_v1.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = guard.get_mut(&id) else {
             return StatusCode::NOT_FOUND.into_response();
         };
+        p.last_activity_ms = now_ms();
         (p.staging_path.clone(), p.write_lock.clone())
     };
 
-    let start = match parse_content_range_start(&headers) {
-        Some(s) => s,
+    let (start, expected_len) = match parse_content_range(&headers) {
+        Some(range) => range,
         None => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -500,26 +917,70 @@ async fn v1_upload_chunk(
                 .into_response();
         }
     };
+    if let Some(len) = expected_len {
+        if len > MAX_CHUNK_BODY_BYTES {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("chunk size {len} exceeds maximum {MAX_CHUNK_BODY_BYTES}"),
+            )
+                .into_response();
+        }
+    }
 
     let _g = write_lock.lock().await;
-    let res: Result<()> = async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&staging_path)
-            .await?;
-        file.seek(SeekFrom::Start(start)).await?;
-        file.write_all(&body).await?;
-        file.flush().await?;
-        Ok(())
-    }
-    .await;
+    let mut file = match tokio::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&staging_path)
+        .await
+    {
+        Ok(f) => f,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
 
-    match res {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    if let Err(err) = file.seek(SeekFrom::Start(start)).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
+
+    let mut data_stream = body.into_data_stream();
+    let mut written: u64 = 0;
+    while let Some(chunk_res) = data_stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(err) => {
+                return (StatusCode::BAD_REQUEST, format!("body stream error: {err}"))
+                    .into_response();
+            }
+        };
+        written = written.saturating_add(chunk.len() as u64);
+        if written > MAX_CHUNK_BODY_BYTES {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("chunk body exceeds maximum {MAX_CHUNK_BODY_BYTES} bytes"),
+            )
+                .into_response();
+        }
+        if let Err(err) = file.write_all(&chunk).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+        }
+    }
+    if let Err(err) = file.flush().await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    }
+
+    if let Some(expected) = expected_len {
+        if written != expected {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Content-Range length mismatch: expected {expected}, wrote {written}"),
+            )
+                .into_response();
+        }
+    }
+
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[derive(Deserialize)]
@@ -531,19 +992,42 @@ struct V1CommitReq {
 async fn v1_commit_cache(
     State(state): State<CacheServerState>,
     Path(id): Path<u64>,
-    Json(req): Json<V1CommitReq>,
+    headers: HeaderMap,
+    body: Body,
 ) -> Response {
-    let pending = { state.pending_v1.lock().unwrap().remove(&id) };
+    if !state.verify_api_auth(&headers) {
+        return unauthorized_response(false);
+    }
+    let bytes = match read_limited_body(body, MAX_META_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let req: V1CommitReq = match serde_json::from_slice(&bytes) {
+        Ok(r) => r,
+        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    };
+
+    let pending = {
+        state
+            .pending_v1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+    };
     let Some(pending) = pending else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
     let meta = match tokio::fs::metadata(&pending.staging_path).await {
         Ok(m) => m,
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&pending.staging_path).await;
+            return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+        }
     };
     let actual_size = meta.len();
     if req.size > 0 && actual_size != req.size {
+        let _ = tokio::fs::remove_file(&pending.staging_path).await;
         return (
             StatusCode::BAD_REQUEST,
             format!("size mismatch: expected {}, got {actual_size}", req.size),
@@ -555,6 +1039,7 @@ async fn v1_commit_cache(
     let rel_path = format!("blobs/{entry_id}.bin");
     let dst = state.root_dir.join(&rel_path);
     if let Err(err) = tokio::fs::rename(&pending.staging_path, &dst).await {
+        let _ = tokio::fs::remove_file(&pending.staging_path).await;
         return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
 
@@ -570,6 +1055,7 @@ async fn v1_commit_cache(
         rel_path,
     };
     if let Err(err) = state.db.put_cache_entry(&entry) {
+        let _ = tokio::fs::remove_file(&dst).await;
         return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
     if let Err(err) = state.prune_to_bytes(state.max_bytes).await {
@@ -580,18 +1066,20 @@ async fn v1_commit_cache(
 
 async fn v1_get_artifact(
     State(state): State<CacheServerState>,
+    uri: Uri,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    serve_blob(&state, &id, false, &headers).await
+    serve_blob(&state, &id, false, &headers, uri.query()).await
 }
 
 async fn v1_head_artifact(
     State(state): State<CacheServerState>,
+    uri: Uri,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    serve_blob(&state, &id, true, &headers).await
+    serve_blob(&state, &id, true, &headers, uri.query()).await
 }
 
 // ---------------------------------------------------------------------------
@@ -605,7 +1093,8 @@ fn protobuf_response_content_type(headers: &HeaderMap) -> Option<&'static str> {
         Some("application/protobuf")
     } else if lower.contains("application/x-protobuf") {
         Some("application/x-protobuf")
-    } else if lower.contains("application/proto") || lower.contains("application/vnd.google.protobuf")
+    } else if lower.contains("application/proto")
+        || lower.contains("application/vnd.google.protobuf")
     {
         Some("application/proto")
     } else {
@@ -629,9 +1118,9 @@ where
             if trimmed.is_empty() {
                 Ok(0)
             } else {
-                trimmed
-                    .parse::<i64>()
-                    .map_err(|e| serde::de::Error::custom(format!("invalid size_bytes string: {e}")))
+                trimmed.parse::<i64>().map_err(|e| {
+                    serde::de::Error::custom(format!("invalid size_bytes string: {e}"))
+                })
             }
         }
         Some(other) => Err(serde::de::Error::custom(format!(
@@ -664,8 +1153,15 @@ struct V2GetUrlResp {
 async fn v2_get_download_url(
     State(state): State<CacheServerState>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
+    if !state.verify_api_auth(&headers) {
+        return unauthorized_response(true);
+    }
+    let body = match read_limited_body(body, MAX_META_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let proto_ct = protobuf_response_content_type(&headers);
     let req = if proto_ct.is_some() {
         decode_v2_get_url_proto(&body)
@@ -685,7 +1181,7 @@ async fn v2_get_download_url(
     let resp = match state.db.lookup_cache_entry(&keys, &req.version, now_ms()) {
         Ok(Some(hit)) => {
             let base = state.base_url(&headers);
-            let url = format!("{base}/_blobs/{}", hit.entry_id);
+            let url = state.sign_blob_url(&base, "/_blobs", &hit.entry_id, "download");
             V2GetUrlResp {
                 ok: true,
                 matched_key_camel: hit.key.clone(),
@@ -734,8 +1230,15 @@ struct V2CreateResp {
 async fn v2_create_entry(
     State(state): State<CacheServerState>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
+    if !state.verify_api_auth(&headers) {
+        return unauthorized_response(true);
+    }
+    let body = match read_limited_body(body, MAX_META_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let proto_ct = protobuf_response_content_type(&headers);
     let req = if proto_ct.is_some() {
         decode_v2_create_proto(&body)
@@ -745,6 +1248,23 @@ async fn v2_create_entry(
             Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
         }
     };
+
+    if state
+        .pending_v2
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+        >= MAX_PENDING_UPLOADS
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "code": "resource_exhausted",
+                "msg": "too many concurrent pending v2 cache uploads",
+            })),
+        )
+            .into_response();
+    }
 
     let cache_id = match state.db.next_cache_id() {
         Ok(id) => id,
@@ -757,20 +1277,27 @@ async fn v2_create_entry(
         return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
 
-    state.pending_v2.lock().unwrap().insert(
-        upload_id.clone(),
-        PendingV2 {
-            upload_id: upload_id.clone(),
-            cache_id,
-            key: req.key,
-            version: req.version,
-            blocks_dir,
-            assembled_path,
-        },
-    );
+    state
+        .pending_v2
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            upload_id.clone(),
+            PendingV2 {
+                upload_id: upload_id.clone(),
+                cache_id,
+                key: req.key,
+                version: req.version,
+                blocks_dir,
+                assembled_path,
+                assembled: false,
+                assembled_size: 0,
+                last_activity_ms: now_ms(),
+            },
+        );
 
     let base = state.base_url(&headers);
-    let upload_url = format!("{base}/_blobs/{upload_id}");
+    let upload_url = state.sign_blob_url(&base, "/_blobs", &upload_id, "upload");
     let resp = V2CreateResp {
         ok: true,
         signed_upload_url_camel: upload_url.clone(),
@@ -798,6 +1325,8 @@ struct V2FinalizeReq {
     size_bytes: i64,
     #[serde(default)]
     version: String,
+    #[serde(default, alias = "uploadId")]
+    upload_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -811,8 +1340,15 @@ struct V2FinalizeResp {
 async fn v2_finalize_entry(
     State(state): State<CacheServerState>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
+    if !state.verify_api_auth(&headers) {
+        return unauthorized_response(true);
+    }
+    let body = match read_limited_body(body, MAX_META_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let proto_ct = protobuf_response_content_type(&headers);
     let req = if proto_ct.is_some() {
         decode_v2_finalize_proto(&body)
@@ -824,28 +1360,73 @@ async fn v2_finalize_entry(
     };
 
     let pending = {
-        let mut guard = state.pending_v2.lock().unwrap();
-        let found_key = guard
-            .values()
-            .filter(|p| p.key == req.key && (req.version.is_empty() || p.version == req.version))
-            .max_by_key(|p| p.cache_id)
-            .map(|p| p.upload_id.clone());
-        found_key.and_then(|k| guard.remove(&k))
+        let mut guard = state.pending_v2.lock().unwrap_or_else(|e| e.into_inner());
+        let selected_id = if let Some(uid) = req
+            .upload_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            guard
+                .get(uid)
+                .filter(|p| p.assembled)
+                .map(|p| p.upload_id.clone())
+        } else {
+            // Only pick COMPLETED (`assembled == true`) uploads so concurrent uploads for the
+            // same key never steal an in-progress upload from another job.
+            let exact_size = (req.size_bytes > 0).then_some(req.size_bytes as u64);
+            let matching_assembled: Vec<&PendingV2> = guard
+                .values()
+                .filter(|p| {
+                    p.assembled
+                        && p.key == req.key
+                        && (req.version.is_empty() || p.version == req.version)
+                })
+                .collect();
+
+            if let Some(sz) = exact_size {
+                matching_assembled
+                    .iter()
+                    .filter(|p| p.assembled_size == sz)
+                    .min_by_key(|p| p.cache_id)
+                    .or_else(|| matching_assembled.iter().min_by_key(|p| p.cache_id))
+                    .map(|p| p.upload_id.clone())
+            } else {
+                matching_assembled
+                    .iter()
+                    .min_by_key(|p| p.cache_id)
+                    .map(|p| p.upload_id.clone())
+            }
+        };
+        selected_id.and_then(|k| guard.remove(&k))
     };
+
     let Some(pending) = pending else {
         return (
             StatusCode::NOT_FOUND,
-            "no pending upload matching key and version",
+            Json(serde_json::json!({
+                "code": "not_found",
+                "msg": "no completed pending upload matching key and version",
+            })),
         )
             .into_response();
     };
 
+    let cleanup_pending = |assembled_path: PathBuf, blocks_dir: PathBuf| async move {
+        let _ = tokio::fs::remove_file(assembled_path).await;
+        let _ = tokio::fs::remove_dir_all(blocks_dir).await;
+    };
+
     let meta = match tokio::fs::metadata(&pending.assembled_path).await {
         Ok(m) => m,
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(err) => {
+            cleanup_pending(pending.assembled_path, pending.blocks_dir).await;
+            return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+        }
     };
     let actual_size = meta.len();
     if req.size_bytes > 0 && actual_size != req.size_bytes as u64 {
+        cleanup_pending(pending.assembled_path, pending.blocks_dir).await;
         return (
             StatusCode::BAD_REQUEST,
             format!(
@@ -860,6 +1441,7 @@ async fn v2_finalize_entry(
     let rel_path = format!("blobs/{entry_id}.bin");
     let dst = state.root_dir.join(&rel_path);
     if let Err(err) = tokio::fs::rename(&pending.assembled_path, &dst).await {
+        cleanup_pending(pending.assembled_path, pending.blocks_dir).await;
         return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
     let _ = tokio::fs::remove_dir_all(&pending.blocks_dir).await;
@@ -876,6 +1458,7 @@ async fn v2_finalize_entry(
         rel_path,
     };
     if let Err(err) = state.db.put_cache_entry(&entry) {
+        let _ = tokio::fs::remove_file(&dst).await;
         return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
     if let Err(err) = state.prune_to_bytes(state.max_bytes).await {
@@ -901,23 +1484,71 @@ async fn v2_finalize_entry(
 // Local Blob endpoints (Azure Block Blob compatible)
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct BlobPutQuery {
-    comp: Option<String>,
-    blockid: Option<String>,
+async fn stream_body_to_new_file(
+    body: Body,
+    path: &FsPath,
+    max_bytes: u64,
+) -> std::result::Result<u64, Response> {
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
+    let mut stream = body.into_data_stream();
+    let mut total: u64 = 0;
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(err) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(path).await;
+                return Err(
+                    (StatusCode::BAD_REQUEST, format!("body stream error: {err}")).into_response(),
+                );
+            }
+        };
+        total = total.saturating_add(chunk.len() as u64);
+        if total > max_bytes {
+            drop(file);
+            let _ = tokio::fs::remove_file(path).await;
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("upload exceeds maximum {max_bytes} bytes"),
+            )
+                .into_response());
+        }
+        if let Err(err) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(path).await;
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response());
+        }
+    }
+
+    if let Err(err) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(path).await;
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response());
+    }
+    Ok(total)
 }
 
 async fn blob_put(
     State(state): State<CacheServerState>,
     Path(upload_id): Path<String>,
-    Query(q): Query<BlobPutQuery>,
-    body: Bytes,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
 ) -> Response {
+    if !state.verify_blob_auth(&headers, uri.query(), &upload_id, "upload") {
+        return unauthorized_response(false);
+    }
+
+    let q = parse_blob_put_query_str(uri.query().unwrap_or(""));
     let (blocks_dir, assembled_path) = {
-        let guard = state.pending_v2.lock().unwrap();
-        let Some(p) = guard.get(&upload_id) else {
+        let mut guard = state.pending_v2.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = guard.get_mut(&upload_id) else {
             return StatusCode::NOT_FOUND.into_response();
         };
+        p.last_activity_ms = now_ms();
         (p.blocks_dir.clone(), p.assembled_path.clone())
     };
 
@@ -927,66 +1558,134 @@ async fn blob_put(
                 return (StatusCode::BAD_REQUEST, "missing blockid").into_response();
             };
             let part_path = blocks_dir.join(block_part_name(block_id));
-            if let Err(err) = tokio::fs::write(&part_path, &body).await {
-                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+            match stream_body_to_new_file(body, &part_path, MAX_CHUNK_BODY_BYTES).await {
+                Ok(written) => azure_created_response(&upload_id, written, now_ms()),
+                Err(resp) => resp,
             }
-            azure_created_response()
         }
         Some("blocklist") => {
-            let xml = String::from_utf8_lossy(&body);
+            let bytes = match read_limited_body(body, MAX_META_BODY_BYTES).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            let xml = String::from_utf8_lossy(&bytes);
             let block_ids = parse_block_list_xml(&xml);
             if block_ids.is_empty() {
                 return (StatusCode::BAD_REQUEST, "empty or invalid BlockList XML").into_response();
             }
-            let res: Result<()> = async {
+            let res: Result<u64> = async {
                 let mut out = tokio::fs::File::create(&assembled_path).await?;
+                let mut total_bytes = 0u64;
                 for bid in block_ids {
                     let part_path = blocks_dir.join(block_part_name(&bid));
-                    let data = tokio::fs::read(&part_path).await?;
-                    out.write_all(&data).await?;
+                    let mut part = tokio::fs::File::open(&part_path).await?;
+                    let copied = tokio::io::copy(&mut part, &mut out).await?;
+                    total_bytes = total_bytes.saturating_add(copied);
                 }
                 out.flush().await?;
-                Ok(())
+                Ok(total_bytes)
             }
             .await;
             match res {
-                Ok(()) => azure_created_response(),
-                Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+                Ok(total_bytes) => {
+                    let ts = now_ms();
+                    if let Some(p) = state
+                        .pending_v2
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(&upload_id)
+                    {
+                        p.assembled = true;
+                        p.assembled_size = total_bytes;
+                        p.last_activity_ms = ts;
+                    }
+                    azure_created_response(&upload_id, total_bytes, ts)
+                }
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(&assembled_path).await;
+                    (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
+                }
             }
         }
-        _ => match tokio::fs::write(&assembled_path, &body).await {
-            Ok(()) => azure_created_response(),
-            Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        _ => match stream_body_to_new_file(body, &assembled_path, MAX_CHUNK_BODY_BYTES).await {
+            Ok(total_bytes) => {
+                let ts = now_ms();
+                if let Some(p) = state
+                    .pending_v2
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&upload_id)
+                {
+                    p.assembled = true;
+                    p.assembled_size = total_bytes;
+                    p.last_activity_ms = ts;
+                }
+                azure_created_response(&upload_id, total_bytes, ts)
+            }
+            Err(resp) => resp,
         },
     }
 }
 
-fn azure_created_response() -> Response {
+fn compute_etag(id: &str, size_bytes: u64, ts_ms: i64) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(id.as_bytes());
+    hasher.update(b":");
+    hasher.update(size_bytes.to_le_bytes());
+    hasher.update(b":");
+    hasher.update(ts_ms.to_le_bytes());
+    let digest = hasher.finalize();
+    format!("\"0x{}\"", hex::encode(&digest[..8]).to_ascii_uppercase())
+}
+
+fn format_http_date(ts_ms: i64) -> String {
+    let secs = (ts_ms / 1000).max(0);
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (UTC, 1970-01-01 = day 0, Thursday).
+    let wday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days % 7) as usize];
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    let mon = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][(month - 1) as usize];
+    format!("{wday}, {day:02} {mon} {year:04} {hour:02}:{min:02}:{sec:02} GMT")
+}
+
+fn azure_created_response(id: &str, size_bytes: u64, ts_ms: i64) -> Response {
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = StatusCode::CREATED;
-    insert_azure_common_headers(resp.headers_mut());
+    insert_azure_common_headers(
+        resp.headers_mut(),
+        &compute_etag(id, size_bytes, ts_ms),
+        ts_ms,
+    );
     resp.headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
     resp
 }
 
-fn insert_azure_common_headers(headers: &mut HeaderMap) {
-    headers.insert(
-        header::ETAG,
-        HeaderValue::from_static("\"0x8DC000000000001\""),
-    );
-    headers.insert(
-        header::LAST_MODIFIED,
-        HeaderValue::from_static("Wed, 01 Jan 2026 00:00:00 GMT"),
-    );
-    headers.insert(
-        "x-ms-blob-type",
-        HeaderValue::from_static("BlockBlob"),
-    );
-    headers.insert(
-        "x-ms-version",
-        HeaderValue::from_static("2021-12-02"),
-    );
+fn insert_azure_common_headers(headers: &mut HeaderMap, etag: &str, ts_ms: i64) {
+    if let Ok(v) = HeaderValue::from_str(etag) {
+        headers.insert(header::ETAG, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&format_http_date(ts_ms)) {
+        headers.insert(header::LAST_MODIFIED, v);
+    }
+    headers.insert("x-ms-blob-type", HeaderValue::from_static("BlockBlob"));
+    headers.insert("x-ms-version", HeaderValue::from_static("2021-12-02"));
     if let Ok(req_id) = HeaderValue::from_str(&uuid::Uuid::new_v4().to_string()) {
         headers.insert("x-ms-request-id", req_id);
     }
@@ -994,21 +1693,26 @@ fn insert_azure_common_headers(headers: &mut HeaderMap) {
 
 async fn blob_get(
     State(state): State<CacheServerState>,
+    uri: Uri,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    serve_blob(&state, &id, false, &headers).await
+    serve_blob(&state, &id, false, &headers, uri.query()).await
 }
 
 async fn blob_head(
     State(state): State<CacheServerState>,
+    uri: Uri,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    serve_blob(&state, &id, true, &headers).await
+    serve_blob(&state, &id, true, &headers, uri.query()).await
 }
 
-fn parse_http_byte_range(headers: &HeaderMap, total_size: u64) -> Option<std::result::Result<(u64, u64), ()>> {
+fn parse_http_byte_range(
+    headers: &HeaderMap,
+    total_size: u64,
+) -> Option<std::result::Result<(u64, u64), ()>> {
     let raw = headers
         .get(header::RANGE)
         .or_else(|| headers.get("x-ms-range"))
@@ -1042,27 +1746,78 @@ fn parse_http_byte_range(headers: &HeaderMap, total_size: u64) -> Option<std::re
     Some(Ok((start, end)))
 }
 
+struct ServedBytesTracker {
+    db: StateDb,
+    entry_id: String,
+    sent: u64,
+    flushed: bool,
+}
+
+impl ServedBytesTracker {
+    fn new(db: StateDb, entry_id: String) -> Self {
+        Self {
+            db,
+            entry_id,
+            sent: 0,
+            flushed: false,
+        }
+    }
+
+    fn record(&mut self, n: u64) {
+        self.sent = self.sent.saturating_add(n);
+    }
+
+    fn flush(&mut self) {
+        if !self.flushed {
+            self.flushed = true;
+            if self.sent > 0 {
+                let _ = self
+                    .db
+                    .record_cache_download(&self.entry_id, self.sent, now_ms());
+            }
+        }
+    }
+}
+
+impl Drop for ServedBytesTracker {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 async fn serve_blob(
     state: &CacheServerState,
     id: &str,
     head_only: bool,
     req_headers: &HeaderMap,
+    raw_query: Option<&str>,
 ) -> Response {
+    if !state.verify_blob_auth(req_headers, raw_query, id, "download") {
+        return unauthorized_response(false);
+    }
+
     let entry = match state.db.get_cache_entry_by_id_or_cache_id(id) {
         Ok(Some(e)) => e,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     };
     let path = state.root_dir.join(&entry.rel_path);
-    let total_size = entry.size_bytes;
-
-    if head_only {
-        if tokio::fs::metadata(&path).await.is_err() {
+    let meta = match tokio::fs::metadata(&path).await {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Reconcile ghost index entry whose underlying blob is missing.
+            let _ = state.db.remove_cache_entry(&entry.entry_id);
             return StatusCode::NOT_FOUND.into_response();
         }
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let total_size = meta.len();
+    let etag = compute_etag(&entry.entry_id, total_size, entry.created_at_ms);
+
+    if head_only {
         let mut resp = Response::new(Body::empty());
         *resp.status_mut() = StatusCode::OK;
-        insert_azure_common_headers(resp.headers_mut());
+        insert_azure_common_headers(resp.headers_mut(), &etag, entry.created_at_ms);
         resp.headers_mut()
             .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         resp.headers_mut().insert(
@@ -1077,6 +1832,10 @@ async fn serve_blob(
 
     let mut file = match tokio::fs::File::open(&path).await {
         Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let _ = state.db.remove_cache_entry(&entry.entry_id);
+            return StatusCode::NOT_FOUND.into_response();
+        }
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
 
@@ -1096,31 +1855,41 @@ async fn serve_blob(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
         let chunk_len = end - start + 1;
-        let _ = state
-            .db
-            .record_cache_download(&entry.entry_id, chunk_len, now_ms());
+        let tracker = ServedBytesTracker::new(state.db.clone(), entry.entry_id.clone());
 
-        let s = stream::unfold((file, chunk_len), |(mut f, remaining)| async move {
-            if remaining == 0 {
-                return None;
-            }
-            let to_read = (remaining as usize).min(64 * 1024);
-            let mut buf = vec![0u8; to_read];
-            match f.read(&mut buf).await {
-                Ok(0) | Err(_) => None,
-                Ok(n) => {
-                    buf.truncate(n);
-                    Some((
-                        Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
-                        (f, remaining.saturating_sub(n as u64)),
-                    ))
+        let s = stream::unfold(
+            (file, chunk_len, tracker),
+            |(mut f, remaining, mut tracker)| async move {
+                if remaining == 0 {
+                    tracker.flush();
+                    return None;
                 }
-            }
-        });
+                let to_read = (remaining as usize).min(64 * 1024);
+                let mut buf = vec![0u8; to_read];
+                match f.read(&mut buf).await {
+                    Ok(0) | Err(_) => {
+                        tracker.flush();
+                        None
+                    }
+                    Ok(n) => {
+                        buf.truncate(n);
+                        tracker.record(n as u64);
+                        let next_rem = remaining.saturating_sub(n as u64);
+                        if next_rem == 0 {
+                            tracker.flush();
+                        }
+                        Some((
+                            Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                            (f, next_rem, tracker),
+                        ))
+                    }
+                }
+            },
+        );
 
         let mut resp = Response::new(Body::from_stream(s));
         *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-        insert_azure_common_headers(resp.headers_mut());
+        insert_azure_common_headers(resp.headers_mut(), &etag, entry.created_at_ms);
         resp.headers_mut()
             .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         resp.headers_mut().insert(
@@ -1136,24 +1905,25 @@ async fn serve_blob(
         return resp;
     }
 
-    let _ = state
-        .db
-        .record_cache_download(&entry.entry_id, total_size, now_ms());
-
-    let s = stream::unfold(file, |mut f| async move {
+    let tracker = ServedBytesTracker::new(state.db.clone(), entry.entry_id.clone());
+    let s = stream::unfold((file, tracker), |(mut f, mut tracker)| async move {
         let mut buf = vec![0u8; 64 * 1024];
         match f.read(&mut buf).await {
-            Ok(0) | Err(_) => None,
+            Ok(0) | Err(_) => {
+                tracker.flush();
+                None
+            }
             Ok(n) => {
                 buf.truncate(n);
-                Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), f))
+                tracker.record(n as u64);
+                Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), (f, tracker)))
             }
         }
     });
 
     let mut resp = Response::new(Body::from_stream(s));
     *resp.status_mut() = StatusCode::OK;
-    insert_azure_common_headers(resp.headers_mut());
+    insert_azure_common_headers(resp.headers_mut(), &etag, entry.created_at_ms);
     resp.headers_mut()
         .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     resp.headers_mut().insert(
@@ -1166,17 +1936,64 @@ async fn serve_blob(
     resp
 }
 
-fn parse_content_range_start(headers: &HeaderMap) -> Option<u64> {
+fn parse_content_range(headers: &HeaderMap) -> Option<(u64, Option<u64>)> {
     let raw = headers.get(header::CONTENT_RANGE)?.to_str().ok()?;
     let rest = raw.trim().strip_prefix("bytes ")?;
     let range_part = rest.split('/').next()?;
-    let start_str = range_part.split('-').next()?.trim();
-    start_str.parse::<u64>().ok()
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end_trimmed = end_str.trim();
+    if end_trimmed.is_empty() {
+        return Some((start, None));
+    }
+    let end = end_trimmed.parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let len = end.checked_sub(start)?.checked_add(1)?;
+    Some((start, Some(len)))
 }
 
 fn block_part_name(block_id: &str) -> String {
     let digest = Sha256::digest(block_id.as_bytes());
     format!("blk-{}.part", hex::encode(digest))
+}
+
+fn xml_unescape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after = &rest[amp_idx + 1..];
+        if let Some(semi_idx) = after.find(';') {
+            let entity = &after[..semi_idx];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi_idx + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn parse_block_list_xml(xml: &str) -> Vec<String> {
@@ -1192,9 +2009,9 @@ fn parse_block_list_xml(xml: &str) -> Vec<String> {
         if matches!(tag, "Latest" | "Committed" | "Uncommitted") {
             let close = format!("</{tag}>");
             if let Some(close_idx) = inner.find(&close) {
-                let val = inner[..close_idx].trim();
+                let val = xml_unescape(inner[..close_idx].trim());
                 if !val.is_empty() {
-                    ids.push(val.to_string());
+                    ids.push(val);
                 }
                 rest = &inner[close_idx + close.len()..];
                 continue;
@@ -1212,10 +2029,8 @@ fn parse_block_list_xml(xml: &str) -> Vec<String> {
 fn proto_response_with_ct(bytes: Vec<u8>, content_type: &'static str) -> Response {
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type),
-    );
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     resp
 }
 
@@ -1359,7 +2174,9 @@ mod tests {
 
     #[tokio::test]
     async fn v2_blob_upload_exceeding_2mib_axum_default_limit_succeeds() {
-        let tmp = std::env::temp_dir().join(format!("rk-cache-large-{}", uuid::Uuid::new_v4()));
+        let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".tmp")
+            .join(format!("rk-cache-large-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
         let db = StateDb::open(&tmp.join("state.db")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1441,5 +2258,211 @@ mod tests {
             .unwrap();
         assert_eq!(dl_bytes.len(), payload.len());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn auth_enforces_jwt_on_api_and_sas_on_blobs_plus_concurrent_v2_and_gc() {
+        let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".tmp")
+            .join(format!("rk-cache-sec-{}", uuid::Uuid::new_v4()));
+        let cache_dir = tmp.join("cache");
+        let stale_staging = cache_dir.join("staging");
+        std::fs::create_dir_all(&stale_staging).unwrap();
+        std::fs::write(stale_staging.join("orphan.bin"), b"stale").unwrap();
+
+        let db = StateDb::open(&tmp.join("state.db")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let secret = b"super-secret-cache-hmac-key-0123456789";
+        let state = CacheServerState::new_with_auth(
+            db,
+            cache_dir.clone(),
+            1,
+            base_url.clone(),
+            secret.to_vec(),
+        )
+        .unwrap();
+
+        // Startup must clear stale staging files.
+        assert!(!stale_staging.join("orphan.bin").exists());
+
+        let state_c = state.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, cache_router(state_c)).await;
+        });
+
+        let client = reqwest::Client::new();
+        let jwt = state.mint_jwt().unwrap();
+
+        // 1. Unauthenticated & forged Twirp calls rejected with 401.
+        let unauth = client
+            .post(format!(
+                "{base_url}/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry"
+            ))
+            .json(&serde_json::json!({ "key": "k1", "version": "v1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong_jwt = mint_runtime_jwt_with_secret(b"wrong-secret");
+        let forged = client
+            .post(format!(
+                "{base_url}/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry"
+            ))
+            .bearer_auth(&wrong_jwt)
+            .json(&serde_json::json!({ "key": "k1", "version": "v1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forged.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Concurrent v2 uploads for the SAME key: A finishes while B is still uploading.
+        let create_a: serde_json::Value = client
+            .post(format!(
+                "{base_url}/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry"
+            ))
+            .bearer_auth(&jwt)
+            .json(&serde_json::json!({ "key": "race-key", "version": "v1" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let create_b: serde_json::Value = client
+            .post(format!(
+                "{base_url}/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry"
+            ))
+            .bearer_auth(&jwt)
+            .json(&serde_json::json!({ "key": "race-key", "version": "v1" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let upload_a = create_a["signed_upload_url"].as_str().unwrap();
+        let upload_b = create_b["signed_upload_url"].as_str().unwrap();
+        assert!(upload_a.contains("sig=") && upload_a.contains("exp="));
+
+        // Tampered blob URL signature rejected with 401.
+        let tampered_url = upload_a.replace("sig=", "sig=00");
+        assert_eq!(
+            client
+                .put(&tampered_url)
+                .body("bad")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Upload A with XML-escaped block ID (`a&b`), do NOT upload B yet!
+        let bid = "blk-a&b";
+        let put_blk = client
+            .put(format!("{upload_a}&comp=block&blockid=blk-a%26b"))
+            .body("PAYLOAD-A-1234")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_blk.status(), StatusCode::CREATED);
+        let xml = "<BlockList><Latest>blk-a&amp;b</Latest></BlockList>";
+        assert_eq!(
+            client
+                .put(format!("{upload_a}&comp=blocklist"))
+                .body(xml)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        let _ = bid;
+
+        // Finalize A must pick A (assembled=true) and NOT steal in-progress B!
+        let fin_a = client
+            .post(format!(
+                "{base_url}/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload"
+            ))
+            .bearer_auth(&jwt)
+            .json(&serde_json::json!({
+                "key": "race-key",
+                "version": "v1",
+                "size_bytes": 14
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fin_a.status(), StatusCode::OK);
+
+        // Download A via signed URL without Bearer header -> succeeds and has real ETag.
+        let dl_meta: serde_json::Value = client
+            .post(format!(
+                "{base_url}/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL"
+            ))
+            .bearer_auth(&jwt)
+            .json(&serde_json::json!({ "key": "race-key", "version": "v1" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let dl_url = dl_meta["signed_download_url"].as_str().unwrap();
+        let dl_resp = client.get(dl_url).send().await.unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        let etag = dl_resp
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(etag, "\"0x8DC000000000001\"");
+        let data = dl_resp.bytes().await.unwrap();
+        assert_eq!(data.as_ref(), b"PAYLOAD-A-1234");
+
+        // B is still pending; GC with ttl=0 reclaims B and removes its staging directory!
+        let _ = upload_b;
+        let reclaimed = state.gc_expired_pending(0).await;
+        assert_eq!(reclaimed, 1);
+
+        // Metadata endpoint > 2 MiB must return 413 Payload Too Large.
+        let huge_meta = vec![b'a'; MAX_META_BODY_BYTES + 1024];
+        let meta_413 = client
+            .post(format!(
+                "{base_url}/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry"
+            ))
+            .bearer_auth(&jwt)
+            .body(huge_meta)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(meta_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Unknown path on fallback must immediately return 404 without buffering.
+        let nf = client
+            .post(format!("{base_url}/unknown/path"))
+            .body("hello")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(nf.status(), StatusCode::NOT_FOUND);
+
+        let st = state.status().unwrap();
+        assert_eq!(st.bytes_served, 14);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn xml_unescape_handles_entities() {
+        assert_eq!(
+            xml_unescape("a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&#65;&#x42;"),
+            "a&b<c>\"d\"'eAB"
+        );
     }
 }
