@@ -10,20 +10,23 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
+use bytes::BytesMut;
 use futures_util::{stream, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::SeekFrom;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::watch;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
+use tokio::sync::{mpsc, watch, Notify};
 
 const GIB: u64 = 1024 * 1024 * 1024;
+const IO_BUF_CAPACITY: usize = 512 * 1024;
+const SMALL_BLOB_INLINE_LIMIT: u64 = 256 * 1024;
 pub const NO_FORWARD_HEADER: &str = "x-runnerkit-no-forward";
 
 /// Maximum body size accepted by JSON / Protobuf / XML metadata endpoints.
@@ -65,6 +68,9 @@ pub struct PeerLookupResponse {
     pub size_bytes: u64,
 }
 
+type SingleflightRx = watch::Receiver<Option<Option<CacheEntryRecord>>>;
+type SingleflightTx = watch::Sender<Option<Option<CacheEntryRecord>>>;
+
 struct UpstreamPullThrough {
     enabled: AtomicBool,
     hub_url: Mutex<Option<String>>,
@@ -72,18 +78,53 @@ struct UpstreamPullThrough {
     peers: Mutex<Vec<CachePeerInfo>>,
     lookup_client: Client,
     download_client: Client,
+    in_flight: Mutex<HashMap<String, SingleflightRx>>,
+}
+
+struct SingleflightLeaderGuard {
+    upstream: Arc<UpstreamPullThrough>,
+    sf_key: String,
+    tx: Option<SingleflightTx>,
+}
+
+impl SingleflightLeaderGuard {
+    fn finish(&mut self, result: Option<CacheEntryRecord>) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+        self.upstream
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.sf_key);
+    }
+}
+
+impl Drop for SingleflightLeaderGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(None));
+        }
+        self.upstream
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.sf_key);
+    }
 }
 
 impl UpstreamPullThrough {
     fn new() -> Self {
         let lookup_client = Client::builder()
             .timeout(Duration::from_secs(3))
+            .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
         let download_client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(60))
+            .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
@@ -94,6 +135,7 @@ impl UpstreamPullThrough {
             peers: Mutex::new(Vec::new()),
             lookup_client,
             download_client,
+            in_flight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -161,6 +203,8 @@ pub struct CacheServerState {
     pending_v1: Arc<Mutex<HashMap<u64, PendingV1>>>,
     pending_v2: Arc<Mutex<HashMap<String, PendingV2>>>,
     prune_lock: Arc<tokio::sync::Mutex<()>>,
+    prune_notify: Arc<Notify>,
+    prune_bg_started: Arc<AtomicBool>,
     upstream: Arc<UpstreamPullThrough>,
 }
 
@@ -223,6 +267,8 @@ impl CacheServerState {
             pending_v1: Arc::new(Mutex::new(HashMap::new())),
             pending_v2: Arc::new(Mutex::new(HashMap::new())),
             prune_lock: Arc::new(tokio::sync::Mutex::new(())),
+            prune_notify: Arc::new(Notify::new()),
+            prune_bg_started: Arc::new(AtomicBool::new(false)),
             upstream: Arc::new(UpstreamPullThrough::new()),
         })
     }
@@ -303,32 +349,27 @@ impl CacheServerState {
         let meta = match tokio::fs::metadata(&path).await {
             Ok(m) => m,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let _ = self.db.remove_cache_entry(&entry.entry_id);
+                let db_c = self.db.clone();
+                let eid = entry.entry_id.clone();
+                let _ = tokio::task::spawn_blocking(move || db_c.remove_cache_entry(&eid)).await;
                 return StatusCode::NOT_FOUND.into_response();
             }
             Err(_) => return StatusCode::NOT_FOUND.into_response(),
         };
         let total_size = meta.len();
-        let file = match tokio::fs::File::open(&path).await {
-            Ok(f) => f,
+        let body = match build_file_range_body(
+            path,
+            0,
+            total_size,
+            self.db.clone(),
+            entry.entry_id.clone(),
+        )
+        .await
+        {
+            Ok(b) => b,
             Err(_) => return StatusCode::NOT_FOUND.into_response(),
         };
-        let tracker = ServedBytesTracker::new(self.db.clone(), entry.entry_id.clone());
-        let s = stream::unfold((file, tracker), |(mut f, mut tracker)| async move {
-            let mut buf = vec![0u8; 64 * 1024];
-            match f.read(&mut buf).await {
-                Ok(0) | Err(_) => {
-                    tracker.flush();
-                    None
-                }
-                Ok(n) => {
-                    buf.truncate(n);
-                    tracker.record(n as u64);
-                    Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), (f, tracker)))
-                }
-            }
-        });
-        let mut resp = Response::new(Body::from_stream(s));
+        let mut resp = Response::new(body);
         *resp.status_mut() = StatusCode::OK;
         resp.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -354,29 +395,113 @@ impl CacheServerState {
             if tokio::fs::metadata(&path).await.is_ok() {
                 return Ok(Some(hit));
             }
-            let _ = self.db.remove_cache_entry(&hit.entry_id);
+            let db_c = self.db.clone();
+            let eid = hit.entry_id.clone();
+            let _ = tokio::task::spawn_blocking(move || db_c.remove_cache_entry(&eid)).await;
         }
 
         if !keys.is_empty() && self.pull_through_enabled() && !has_no_forward_header(headers) {
-            let candidates = self.upstream.candidate_urls();
             let primary_key = keys.first().map(String::as_str).unwrap_or("");
             let restore_keys = if keys.len() > 1 { &keys[1..] } else { &[] };
-            for base_url in candidates {
-                match self
-                    .fetch_from_peer(&base_url, primary_key, restore_keys, version)
-                    .await
-                {
-                    Ok(Some(entry)) => {
-                        tracing::info!(
-                            "[cache] pull-through hit from {base_url}: key={:?} ({} bytes)",
-                            entry.key,
-                            entry.size_bytes
-                        );
+            let sf_key = format!("{version}\0{primary_key}");
+
+            // Singleflight deduplication: coalesce concurrent misses for the same `(version, primary_key)`
+            // so only one upstream lookup + blob download runs per node.
+            enum SfRole {
+                Leader(SingleflightLeaderGuard),
+                Follower(SingleflightRx),
+            }
+
+            let role = {
+                let mut map = self
+                    .upstream
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(existing_rx) = map.get(&sf_key) {
+                    SfRole::Follower(existing_rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(sf_key.clone(), rx);
+                    SfRole::Leader(SingleflightLeaderGuard {
+                        upstream: self.upstream.clone(),
+                        sf_key: sf_key.clone(),
+                        tx: Some(tx),
+                    })
+                }
+            };
+
+            match role {
+                SfRole::Follower(mut rx) => {
+                    let shared_res = loop {
+                        if let Some(done) = rx.borrow().clone() {
+                            break done;
+                        }
+                        if rx.changed().await.is_err() {
+                            break None;
+                        }
+                    };
+                    if let Some(entry) = shared_res {
+                        self.db.record_cache_hit();
                         return Ok(Some(entry));
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        tracing::debug!("[cache] pull-through peer {base_url} skipped: {err}");
+                    // If leader missed on primary_key, re-check local index once before falling back.
+                    if let Some(hit) = self.db.lookup_cache_entry_with_metrics(
+                        keys,
+                        version,
+                        now_ms(),
+                        true,
+                        false,
+                    )? {
+                        let path = self.root_dir.join(&hit.rel_path);
+                        if tokio::fs::metadata(&path).await.is_ok() {
+                            return Ok(Some(hit));
+                        }
+                    }
+                }
+                SfRole::Leader(mut guard) => {
+                    // Double-check local cache in case a previous leader just populated it.
+                    if let Some(hit) = self.db.lookup_cache_entry_with_metrics(
+                        keys,
+                        version,
+                        now_ms(),
+                        true,
+                        false,
+                    )? {
+                        let path = self.root_dir.join(&hit.rel_path);
+                        if tokio::fs::metadata(&path).await.is_ok() {
+                            guard.finish(Some(hit.clone()));
+                            return Ok(Some(hit));
+                        }
+                    }
+
+                    let candidates = self.upstream.candidate_urls();
+                    let mut fetched: Option<CacheEntryRecord> = None;
+                    for base_url in candidates {
+                        match self
+                            .fetch_from_peer(&base_url, primary_key, restore_keys, version)
+                            .await
+                        {
+                            Ok(Some(entry)) => {
+                                tracing::info!(
+                                    "[cache] pull-through hit from {base_url}: key={:?} ({} bytes)",
+                                    entry.key,
+                                    entry.size_bytes
+                                );
+                                fetched = Some(entry);
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::debug!(
+                                    "[cache] pull-through peer {base_url} skipped: {err}"
+                                );
+                            }
+                        }
+                    }
+                    guard.finish(fetched.clone());
+                    if let Some(entry) = fetched {
+                        return Ok(Some(entry));
                     }
                 }
             }
@@ -446,7 +571,8 @@ impl CacheServerState {
             .staging_dir
             .join(format!("pull-{}.bin", uuid::Uuid::new_v4()));
         let download_res: Result<u64> = async {
-            let mut file = tokio::fs::File::create(&staging_path).await?;
+            let file = tokio::fs::File::create(&staging_path).await?;
+            let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
             let mut body_stream = blob_resp.bytes_stream();
             let mut total: u64 = 0;
             let limit = self.max_bytes.max(MAX_CHUNK_BODY_BYTES);
@@ -456,9 +582,9 @@ impl CacheServerState {
                 if total > limit {
                     anyhow::bail!("peer cache blob exceeds local cache limit ({limit} bytes)");
                 }
-                file.write_all(&chunk).await?;
+                writer.write_all(&chunk).await?;
             }
-            file.flush().await?;
+            writer.flush().await?;
             Ok(total)
         }
         .await;
@@ -503,14 +629,17 @@ impl CacheServerState {
             last_access_ms: ts,
             rel_path,
         };
-        if let Err(err) = self.db.put_cache_entry(&entry) {
+        let db_c = self.db.clone();
+        let entry_c = entry.clone();
+        let put_res = tokio::task::spawn_blocking(move || db_c.put_cache_entry(&entry_c))
+            .await
+            .map_err(|e| anyhow::anyhow!("put_cache_entry task failed: {e}"))?;
+        if let Err(err) = put_res {
             let _ = tokio::fs::remove_file(&dst).await;
             return Err(err);
         }
         let _ = self.db.record_upstream_fetch(written);
-        if let Err(err) = self.prune_to_bytes(self.max_bytes).await {
-            tracing::warn!("cache LRU prune error after pull-through: {err}");
-        }
+        self.schedule_prune_after_commit().await;
         Ok(Some(entry))
     }
 
@@ -611,8 +740,10 @@ impl CacheServerState {
         removed
     }
 
-    /// Spawns a background task that periodically cleans up expired staging uploads (1h TTL).
+    /// Spawns a background task that periodically cleans up expired staging uploads (1h TTL)
+    /// and handles asynchronous cache LRU eviction signals.
     pub fn spawn_background_gc(&self, mut shutdown_rx: watch::Receiver<bool>) {
+        self.prune_bg_started.store(true, Ordering::Release);
         let state = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(300));
@@ -622,6 +753,11 @@ impl CacheServerState {
                     res = shutdown_rx.changed() => {
                         if res.is_err() || *shutdown_rx.borrow() {
                             break;
+                        }
+                    }
+                    _ = state.prune_notify.notified() => {
+                        if let Err(err) = state.prune_to_bytes(state.max_bytes).await {
+                            tracing::warn!("background cache LRU prune error: {err}");
                         }
                     }
                     _ = interval.tick() => {
@@ -637,9 +773,46 @@ impl CacheServerState {
         });
     }
 
+    fn ensure_background_prune_task(&self) {
+        if self
+            .prune_bg_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            loop {
+                state.prune_notify.notified().await;
+                if let Err(err) = state.prune_to_bytes(state.max_bytes).await {
+                    tracing::warn!("background cache LRU prune error: {err}");
+                }
+            }
+        });
+    }
+
+    /// Post-commit LRU maintenance: O(1) skip below 95% watermark, background prune in the
+    /// 95%..=100% band, and synchronous hard-cap enforcement only when `max_bytes` is exceeded.
+    async fn schedule_prune_after_commit(&self) {
+        let cur = self.db.cache_total_bytes();
+        let soft_watermark = self.max_bytes.saturating_mul(95) / 100;
+        if cur <= soft_watermark {
+            return;
+        }
+        if cur > self.max_bytes {
+            if let Err(err) = self.prune_to_bytes(self.max_bytes).await {
+                tracing::warn!("cache LRU prune error: {err}");
+            }
+        } else {
+            self.ensure_background_prune_task();
+            self.prune_notify.notify_one();
+        }
+    }
+
     /// Evicts least-recently-used cache entries until total size fits within `target_bytes`.
-    /// Serialized by an async mutex and only deletes index entries when blob removal succeeds
-    /// or the file is already absent (`NotFound`).
+    /// Serialized by an async mutex, removes blob files, and deletes all evicted index entries
+    /// in a single batched `redb` write transaction.
     pub async fn prune_to_bytes(&self, target_bytes: u64) -> Result<CachePruneResult> {
         let _prune_guard = self.prune_lock.lock().await;
         let mut entries = self.db.list_cache_entries()?;
@@ -655,6 +828,7 @@ impl CacheServerState {
 
         // Oldest last_access_ms first (tie-break by created_at_ms).
         entries.sort_by_key(|e| (e.last_access_ms, e.created_at_ms));
+        let mut evicted_ids: Vec<String> = Vec::new();
         let mut evicted_entries = 0usize;
         let mut freed_bytes = 0u64;
         let mut remaining_entries = entries.len();
@@ -675,11 +849,18 @@ impl CacheServerState {
                     continue;
                 }
             }
-            let _ = self.db.remove_cache_entry(&entry.entry_id)?;
+            evicted_ids.push(entry.entry_id);
             total_bytes = total_bytes.saturating_sub(entry.size_bytes);
             freed_bytes = freed_bytes.saturating_add(entry.size_bytes);
             evicted_entries += 1;
             remaining_entries = remaining_entries.saturating_sub(1);
+        }
+
+        if !evicted_ids.is_empty() {
+            let db_c = self.db.clone();
+            tokio::task::spawn_blocking(move || db_c.remove_cache_entries_batch(&evicted_ids))
+                .await
+                .map_err(|e| anyhow::anyhow!("batch cache prune task failed: {e}"))??;
         }
 
         Ok(CachePruneResult {
@@ -831,50 +1012,67 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     None
 }
 
-/// Verifies a 3-segment Base64URL HS256 JWT signed with `secret`.
+/// Verifies a 3-segment Base64URL HS256 JWT signed with `secret` without allocating signing input.
 pub fn verify_hs256_jwt(secret: &[u8], token: &str) -> bool {
-    let mut parts = token.split('.');
-    let (Some(hdr_b64), Some(pay_b64), Some(sig_b64), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
+    let Some(dot1) = token.find('.') else {
         return false;
     };
+    let rest = &token[dot1 + 1..];
+    let Some(rel_dot2) = rest.find('.') else {
+        return false;
+    };
+    let dot2 = dot1 + 1 + rel_dot2;
+    let sig_b64 = &token[dot2 + 1..];
+    if sig_b64.contains('.') {
+        return false;
+    }
+    let hdr_b64 = &token[..dot1];
+    let pay_b64 = &token[dot1 + 1..dot2];
+
     let Ok(provided_sig) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(sig_b64) else {
         return false;
     };
     if provided_sig.len() != 32 {
         return false;
     }
-    let signing_input = format!("{hdr_b64}.{pay_b64}");
+    let signing_input = &token[..dot2];
     let expected_sig = hmac_sha256(secret, signing_input.as_bytes());
     if !constant_time_eq(&expected_sig, &provided_sig) {
         return false;
     }
 
+    #[derive(Deserialize)]
+    struct JwtHeader<'a> {
+        alg: &'a str,
+    }
+    #[derive(Deserialize)]
+    struct JwtPayload {
+        exp: u64,
+        #[serde(default)]
+        nbf: Option<u64>,
+    }
+
     let Ok(hdr_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(hdr_b64) else {
         return false;
     };
-    let Ok(hdr) = serde_json::from_slice::<serde_json::Value>(&hdr_bytes) else {
+    let Ok(hdr) = serde_json::from_slice::<JwtHeader<'_>>(&hdr_bytes) else {
         return false;
     };
-    if hdr.get("alg").and_then(|v| v.as_str()) != Some("HS256") {
+    if hdr.alg != "HS256" {
         return false;
     }
 
     let Ok(pay_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(pay_b64) else {
         return false;
     };
-    let Ok(pay) = serde_json::from_slice::<serde_json::Value>(&pay_bytes) else {
+    let Ok(pay) = serde_json::from_slice::<JwtPayload>(&pay_bytes) else {
         return false;
     };
     let now = now_secs();
-    let Some(exp) = pay.get("exp").and_then(|v| v.as_u64()) else {
-        return false;
-    };
-    if exp <= now {
+    if pay.exp <= now {
         return false;
     }
-    if let Some(nbf) = pay.get("nbf").and_then(|v| v.as_u64()) {
+    if let Some(nbf) = pay.nbf {
         if nbf > now.saturating_add(60) {
             return false;
         }
@@ -1325,6 +1523,7 @@ async fn v1_upload_chunk(
         return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
 
+    let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
     let mut data_stream = body.into_data_stream();
     let mut written: u64 = 0;
     while let Some(chunk_res) = data_stream.next().await {
@@ -1343,11 +1542,11 @@ async fn v1_upload_chunk(
             )
                 .into_response();
         }
-        if let Err(err) = file.write_all(&chunk).await {
+        if let Err(err) = writer.write_all(&chunk).await {
             return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
         }
     }
-    if let Err(err) = file.flush().await {
+    if let Err(err) = writer.flush().await {
         return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
 
@@ -1435,13 +1634,21 @@ async fn v1_commit_cache(
         last_access_ms: ts,
         rel_path,
     };
-    if let Err(err) = state.db.put_cache_entry(&entry) {
-        let _ = tokio::fs::remove_file(&dst).await;
-        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    let db_c = state.db.clone();
+    let entry_c = entry;
+    let put_res = tokio::task::spawn_blocking(move || db_c.put_cache_entry(&entry_c)).await;
+    match put_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            let _ = tokio::fs::remove_file(&dst).await;
+            return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+        }
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&dst).await;
+            return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+        }
     }
-    if let Err(err) = state.prune_to_bytes(state.max_bytes).await {
-        tracing::warn!("cache LRU prune error: {err}");
-    }
+    state.schedule_prune_after_commit().await;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -1841,13 +2048,21 @@ async fn v2_finalize_entry(
         last_access_ms: ts,
         rel_path,
     };
-    if let Err(err) = state.db.put_cache_entry(&entry) {
-        let _ = tokio::fs::remove_file(&dst).await;
-        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    let db_c = state.db.clone();
+    let entry_c = entry;
+    let put_res = tokio::task::spawn_blocking(move || db_c.put_cache_entry(&entry_c)).await;
+    match put_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            let _ = tokio::fs::remove_file(&dst).await;
+            return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+        }
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&dst).await;
+            return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+        }
     }
-    if let Err(err) = state.prune_to_bytes(state.max_bytes).await {
-        tracing::warn!("cache LRU prune error: {err}");
-    }
+    state.schedule_prune_after_commit().await;
 
     let resp = V2FinalizeResp {
         ok: true,
@@ -1873,9 +2088,10 @@ async fn stream_body_to_new_file(
     path: &FsPath,
     max_bytes: u64,
 ) -> std::result::Result<u64, Response> {
-    let mut file = tokio::fs::File::create(path)
+    let file = tokio::fs::File::create(path)
         .await
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
+    let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
     let mut stream = body.into_data_stream();
     let mut total: u64 = 0;
 
@@ -1883,7 +2099,7 @@ async fn stream_body_to_new_file(
         let chunk = match chunk_res {
             Ok(c) => c,
             Err(err) => {
-                drop(file);
+                drop(writer);
                 let _ = tokio::fs::remove_file(path).await;
                 return Err(
                     (StatusCode::BAD_REQUEST, format!("body stream error: {err}")).into_response(),
@@ -1892,7 +2108,7 @@ async fn stream_body_to_new_file(
         };
         total = total.saturating_add(chunk.len() as u64);
         if total > max_bytes {
-            drop(file);
+            drop(writer);
             let _ = tokio::fs::remove_file(path).await;
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -1900,15 +2116,15 @@ async fn stream_body_to_new_file(
             )
                 .into_response());
         }
-        if let Err(err) = file.write_all(&chunk).await {
-            drop(file);
+        if let Err(err) = writer.write_all(&chunk).await {
+            drop(writer);
             let _ = tokio::fs::remove_file(path).await;
             return Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response());
         }
     }
 
-    if let Err(err) = file.flush().await {
-        drop(file);
+    if let Err(err) = writer.flush().await {
+        drop(writer);
         let _ = tokio::fs::remove_file(path).await;
         return Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response());
     }
@@ -1957,19 +2173,34 @@ async fn blob_put(
             if block_ids.is_empty() {
                 return (StatusCode::BAD_REQUEST, "empty or invalid BlockList XML").into_response();
             }
-            let res: Result<u64> = async {
-                let mut out = tokio::fs::File::create(&assembled_path).await?;
+            let assembled_c = assembled_path.clone();
+            let blocks_dir_c = blocks_dir.clone();
+            let res: Result<u64> = tokio::task::spawn_blocking(move || {
+                // Use a single reusable 1 MiB userspace buffer rather than `std::io::copy`
+                // (`copy_file_range`), which on CoW filesystems like Btrfs forces synchronous
+                // dirty-page writeback (`filemap_write_and_wait_range`) on freshly written blocks
+                // that are deleted immediately on finalize.
+                let mut out = std::fs::File::create(&assembled_c)?;
+                let mut buf = vec![0u8; 1024 * 1024];
                 let mut total_bytes = 0u64;
                 for bid in block_ids {
-                    let part_path = blocks_dir.join(block_part_name(&bid));
-                    let mut part = tokio::fs::File::open(&part_path).await?;
-                    let copied = tokio::io::copy(&mut part, &mut out).await?;
-                    total_bytes = total_bytes.saturating_add(copied);
+                    let part_path = blocks_dir_c.join(block_part_name(&bid));
+                    let mut part = std::fs::File::open(&part_path)?;
+                    loop {
+                        let n = part.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        out.write_all(&buf[..n])?;
+                        total_bytes = total_bytes.saturating_add(n as u64);
+                    }
                 }
-                out.flush().await?;
+                out.flush()?;
                 Ok(total_bytes)
-            }
-            .await;
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("blocklist assemble task failed: {e}"))
+            .and_then(|r| r);
             match res {
                 Ok(total_bytes) => {
                     let ts = now_ms();
@@ -2169,6 +2400,89 @@ impl Drop for ServedBytesTracker {
     }
 }
 
+async fn build_file_range_body(
+    path: PathBuf,
+    start: u64,
+    length: u64,
+    db: StateDb,
+    entry_id: String,
+) -> std::io::Result<Body> {
+    if length == 0 {
+        return Ok(Body::empty());
+    }
+
+    // Fast inline path for small blobs (<= 256 KiB): single blocking read into one Bytes buffer
+    // with zero channel overhead.
+    if length <= SMALL_BLOB_INLINE_LIMIT {
+        let len_usize = length as usize;
+        let data = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+            let mut file = std::fs::File::open(&path)?;
+            if start > 0 {
+                file.seek(SeekFrom::Start(start))?;
+            }
+            let mut buf = Vec::with_capacity(len_usize);
+            file.take(length).read_to_end(&mut buf)?;
+            Ok(buf)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        let _ = db.record_cache_download(&entry_id, data.len() as u64, now_ms());
+        return Ok(Body::from(Bytes::from(data)));
+    }
+
+    // Large blobs: single dedicated blocking reader thread streaming 512 KiB chunks over
+    // a bounded channel so Tokio workers never allocate per-chunk buffers or bounce threads.
+    let path_verify = path.clone();
+    let file = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+        let mut f = std::fs::File::open(&path_verify)?;
+        if start > 0 {
+            f.seek(SeekFrom::Start(start))?;
+        }
+        Ok(f)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+
+    let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(8);
+    let tracker = ServedBytesTracker::new(db, entry_id);
+
+    tokio::task::spawn_blocking(move || {
+        let mut f = file;
+        let mut remaining = length;
+        let mut tracker = tracker;
+        let mut buf = BytesMut::with_capacity(IO_BUF_CAPACITY);
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(IO_BUF_CAPACITY);
+            if buf.capacity() < to_read {
+                buf.reserve(to_read - buf.len());
+            }
+            buf.resize(to_read, 0);
+            match f.read(&mut buf[..to_read]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.truncate(n);
+                    let chunk = buf.split().freeze();
+                    remaining = remaining.saturating_sub(n as u64);
+                    tracker.record(n as u64);
+                    if tx.blocking_send(Ok(chunk)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(err));
+                    break;
+                }
+            }
+        }
+        tracker.flush();
+    });
+
+    let s = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Ok(Body::from_stream(s))
+}
+
 async fn serve_blob(
     state: &CacheServerState,
     id: &str,
@@ -2190,7 +2504,9 @@ async fn serve_blob(
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             // Reconcile ghost index entry whose underlying blob is missing.
-            let _ = state.db.remove_cache_entry(&entry.entry_id);
+            let db_c = state.db.clone();
+            let eid = entry.entry_id.clone();
+            let _ = tokio::task::spawn_blocking(move || db_c.remove_cache_entry(&eid)).await;
             return StatusCode::NOT_FOUND.into_response();
         }
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
@@ -2214,15 +2530,6 @@ async fn serve_blob(
         return resp;
     }
 
-    let mut file = match tokio::fs::File::open(&path).await {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let _ = state.db.remove_cache_entry(&entry.entry_id);
-            return StatusCode::NOT_FOUND.into_response();
-        }
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
-
     if let Some(range_res) = parse_http_byte_range(req_headers, total_size) {
         let (start, end) = match range_res {
             Ok(pair) => pair,
@@ -2235,43 +2542,27 @@ async fn serve_blob(
                 return resp;
             }
         };
-        if file.seek(SeekFrom::Start(start)).await.is_err() {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
         let chunk_len = end - start + 1;
-        let tracker = ServedBytesTracker::new(state.db.clone(), entry.entry_id.clone());
+        let body = match build_file_range_body(
+            path,
+            start,
+            chunk_len,
+            state.db.clone(),
+            entry.entry_id.clone(),
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let db_c = state.db.clone();
+                let eid = entry.entry_id.clone();
+                let _ = tokio::task::spawn_blocking(move || db_c.remove_cache_entry(&eid)).await;
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
 
-        let s = stream::unfold(
-            (file, chunk_len, tracker),
-            |(mut f, remaining, mut tracker)| async move {
-                if remaining == 0 {
-                    tracker.flush();
-                    return None;
-                }
-                let to_read = (remaining as usize).min(64 * 1024);
-                let mut buf = vec![0u8; to_read];
-                match f.read(&mut buf).await {
-                    Ok(0) | Err(_) => {
-                        tracker.flush();
-                        None
-                    }
-                    Ok(n) => {
-                        buf.truncate(n);
-                        tracker.record(n as u64);
-                        let next_rem = remaining.saturating_sub(n as u64);
-                        if next_rem == 0 {
-                            tracker.flush();
-                        }
-                        Some((
-                            Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
-                            (f, next_rem, tracker),
-                        ))
-                    }
-                }
-            },
-        );
-
-        let mut resp = Response::new(Body::from_stream(s));
+        let mut resp = Response::new(body);
         *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
         insert_azure_common_headers(resp.headers_mut(), &etag, entry.created_at_ms);
         resp.headers_mut()
@@ -2289,23 +2580,26 @@ async fn serve_blob(
         return resp;
     }
 
-    let tracker = ServedBytesTracker::new(state.db.clone(), entry.entry_id.clone());
-    let s = stream::unfold((file, tracker), |(mut f, mut tracker)| async move {
-        let mut buf = vec![0u8; 64 * 1024];
-        match f.read(&mut buf).await {
-            Ok(0) | Err(_) => {
-                tracker.flush();
-                None
-            }
-            Ok(n) => {
-                buf.truncate(n);
-                tracker.record(n as u64);
-                Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), (f, tracker)))
-            }
+    let body = match build_file_range_body(
+        path,
+        0,
+        total_size,
+        state.db.clone(),
+        entry.entry_id.clone(),
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let db_c = state.db.clone();
+            let eid = entry.entry_id.clone();
+            let _ = tokio::task::spawn_blocking(move || db_c.remove_cache_entry(&eid)).await;
+            return StatusCode::NOT_FOUND.into_response();
         }
-    });
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
 
-    let mut resp = Response::new(Body::from_stream(s));
+    let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::OK;
     insert_azure_common_headers(resp.headers_mut(), &etag, entry.created_at_ms);
     resp.headers_mut()
@@ -2848,5 +3142,132 @@ mod tests {
             xml_unescape("a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&#65;&#x42;"),
             "a&b<c>\"d\"'eAB"
         );
+    }
+
+    #[tokio::test]
+    async fn pull_through_singleflight_coalesces_concurrent_misses() {
+        use std::sync::atomic::AtomicU64;
+
+        let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".tmp")
+            .join(format!("rk-sf-{}", uuid::Uuid::new_v4()));
+        let dir_a = tmp.join("node-a");
+        let dir_b = tmp.join("node-b");
+
+        let db_a = StateDb::open(&tmp.join("a.db")).unwrap();
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let base_a = format!("http://{addr_a}");
+        let state_a =
+            CacheServerState::new_without_auth(db_a.clone(), dir_a.clone(), 1, base_a.clone())
+                .unwrap();
+
+        let payload = vec![0xABu8; 512 * 1024];
+        let eid = "sf-entry-1".to_string();
+        let rel = format!("blobs/{eid}.bin");
+        std::fs::write(dir_a.join(&rel), &payload).unwrap();
+        let cid = db_a.next_cache_id().unwrap();
+        db_a.put_cache_entry(&CacheEntryRecord {
+            entry_id: eid,
+            cache_id: cid,
+            key: "sf-key".into(),
+            version: "v1".into(),
+            size_bytes: payload.len() as u64,
+            created_at_ms: now_ms(),
+            last_access_ms: now_ms(),
+            rel_path: rel,
+        })
+        .unwrap();
+
+        let lookups = Arc::new(AtomicU64::new(0));
+        let downloads = Arc::new(AtomicU64::new(0));
+        let l_c = lookups.clone();
+        let d_c = downloads.clone();
+        let st_a_l = state_a.clone();
+        let st_a_b = state_a.clone();
+        let app_a = Router::new()
+            .route(
+                "/api/v1/cache/peer/lookup",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let l_c = l_c.clone();
+                    let st = st_a_l.clone();
+                    async move {
+                        l_c.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let key = q.get("key").cloned().unwrap_or_default();
+                        let version = q.get("version").cloned().unwrap_or_default();
+                        match st.lookup_local_for_peer(&[key], &version) {
+                            Ok(Some(hit)) => Json(PeerLookupResponse {
+                                id: hit.entry_id,
+                                cache_id: hit.cache_id,
+                                key: hit.key,
+                                version: hit.version,
+                                size_bytes: hit.size_bytes,
+                            })
+                            .into_response(),
+                            _ => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/cache/peer/blob/{id}",
+                get(move |Path(id): Path<String>| {
+                    let d_c = d_c.clone();
+                    let st = st_a_b.clone();
+                    async move {
+                        d_c.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        st.serve_peer_blob(&id).await
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_a, app_a).await;
+        });
+
+        let db_b = StateDb::open(&tmp.join("b.db")).unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let base_b = format!("http://{addr_b}");
+        let state_b = CacheServerState::new_without_auth(db_b, dir_b, 1, base_b.clone())
+            .unwrap()
+            .with_pull_through(true, Some(base_a), None);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_b, cache_router(state_b)).await;
+        });
+
+        let client = reqwest::Client::new();
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let c = client.clone();
+            let u = format!(
+                "{base_b}/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL"
+            );
+            let b = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let resp: serde_json::Value = c
+                    .post(&u)
+                    .json(&serde_json::json!({ "key": "sf-key", "version": "v1" }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(resp["ok"], true);
+                let dl_url = resp["signed_download_url"].as_str().unwrap();
+                let bytes = c.get(dl_url).send().await.unwrap().bytes().await.unwrap();
+                assert_eq!(bytes.len(), 512 * 1024);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(lookups.load(Ordering::Relaxed), 1);
+        assert_eq!(downloads.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

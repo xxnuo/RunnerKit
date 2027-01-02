@@ -554,7 +554,15 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
     logLines: [],
     droppedLogLines: 0,
     activeLog: null,
-    lastJobsRefreshMs: 0
+    lastJobsRefreshMs: 0,
+    renderSig: {
+      overview: '',
+      nodes: '',
+      cache: '',
+      nodeFilter: ''
+    },
+    pendingLogs: [],
+    logRafId: 0
   };
 
   var esc = function (s) {
@@ -646,18 +654,47 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
     Object.keys(VIEW_META).forEach(function (k) {
       document.getElementById('view-' + k).hidden = k !== view;
     });
+    if (state.overview) {
+      renderActiveView(state.overview);
+    }
     if (view === 'jobs') fetchJobs();
+  }
+
+  function renderActiveView(ov) {
+    if (!ov) return;
+    if (state.view === 'overview') {
+      renderOverviewPanel(ov);
+    } else if (state.view === 'nodes') {
+      renderNodes(ov.nodes || []);
+    } else if (state.view === 'cache') {
+      renderCache(ov.cache || {});
+    } else if (state.view === 'jobs') {
+      syncNodeFilter(ov.nodes || []);
+      if (Date.now() - state.lastJobsRefreshMs >= 2000) {
+        state.lastJobsRefreshMs = Date.now();
+        fetchJobs();
+      }
+    }
   }
 
   function renderOverview(ov) {
     if (!ov) return;
-    var sum = ov.summary || {};
-    var cache = ov.cache || {};
-
     document.getElementById('hubNodeLabel').textContent = ov.hub_node || '--';
     document.getElementById('hubRoleLabel').textContent = roleText(ov.hub_role);
     document.getElementById('versionLabel').textContent = 'v' + (ov.version || '0.2.0');
     document.getElementById('updatedLabel').textContent = new Date(ov.generated_at_ms || Date.now()).toLocaleTimeString('zh-CN', { hour12: false });
+
+    syncNodeFilter(ov.nodes || []);
+    renderActiveView(ov);
+  }
+
+  function renderOverviewPanel(ov) {
+    var sum = ov.summary || {};
+    var cache = ov.cache || {};
+    var recent = ov.recent_jobs || [];
+    var sig = JSON.stringify([sum, cache.hit_rate, cache.bytes_served, recent.slice(0, 12)]);
+    if (sig === state.renderSig.overview) return;
+    state.renderSig.overview = sig;
 
     document.getElementById('kpiNodes').textContent = (sum.online_nodes || 0) + ' / ' + (sum.total_nodes || 0);
     var plats = sum.platforms || [];
@@ -692,7 +729,6 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
       }).join('');
     }
 
-    var recent = ov.recent_jobs || [];
     var tbody = document.getElementById('overviewJobsBody');
     if (!recent.length) {
       tbody.innerHTML = '<tr><td colspan="7" class="empty">暂无构建任务</td></tr>';
@@ -712,17 +748,12 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
         '</tr>';
       }).join('');
     }
-
-    renderNodes(ov.nodes || []);
-    renderCache(cache);
-    syncNodeFilter(ov.nodes || []);
-    if (state.view === 'jobs' && Date.now() - state.lastJobsRefreshMs >= 2000) {
-      state.lastJobsRefreshMs = Date.now();
-      fetchJobs();
-    }
   }
 
   function renderNodes(nodes) {
+    var sig = JSON.stringify(nodes);
+    if (sig === state.renderSig.nodes) return;
+    state.renderSig.nodes = sig;
     var box = document.getElementById('nodesContainer');
     if (!nodes.length) {
       box.innerHTML = '<div class="card"><div class="empty">暂无已注册节点</div></div>';
@@ -795,16 +826,16 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
   }
 
   function syncNodeFilter(nodes) {
+    var namesSig = nodes.map(function (n) { return n.node_name; }).join('\u0000');
+    if (namesSig === state.renderSig.nodeFilter) return;
+    state.renderSig.nodeFilter = namesSig;
     var sel = document.getElementById('jobNodeFilter');
     var cur = sel.value;
     var opts = ['<option value="">全部节点</option>'].concat(nodes.map(function (n) {
       return '<option value="' + esc(n.node_name) + '">' + esc(n.node_name) + '</option>';
     }));
-    var html = opts.join('');
-    if (sel.innerHTML !== html) {
-      sel.innerHTML = html;
-      sel.value = cur;
-    }
+    sel.innerHTML = opts.join('');
+    sel.value = cur;
   }
 
   function renderJobsTable() {
@@ -850,6 +881,9 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
 
   function renderCache(cache) {
     if (!cache) return;
+    var sig = JSON.stringify(cache);
+    if (sig === state.renderSig.cache) return;
+    state.renderSig.cache = sig;
     document.getElementById('cacheEntries').textContent = String(cache.entry_count || 0);
     document.getElementById('cacheHits').textContent = String(cache.hits || 0);
     document.getElementById('cacheMisses').textContent = String(cache.misses || 0);
@@ -933,25 +967,57 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
     }
   }
 
-  function appendConsoleLine(text, cls) {
+  function flushPendingConsoleLines() {
+    state.logRafId = 0;
+    var queue = state.pendingLogs;
+    if (!queue.length) return;
+    state.pendingLogs = [];
+
     var body = document.getElementById('consoleBody');
-    if (state.logLines.length >= MAX_LOG_LINES) {
-      state.logLines.shift();
-      state.droppedLogLines += 1;
-      if (body.firstChild) body.removeChild(body.firstChild);
+    var overflow = state.logLines.length + queue.length - MAX_LOG_LINES;
+    if (overflow > 0) {
+      var removeFromDom = Math.min(overflow, state.logLines.length);
+      state.logLines.splice(0, removeFromDom);
+      state.droppedLogLines += removeFromDom;
+      for (var r = 0; r < removeFromDom && body.firstChild; r++) {
+        body.removeChild(body.firstChild);
+      }
+      if (queue.length > MAX_LOG_LINES) {
+        var dropNew = queue.length - MAX_LOG_LINES;
+        state.droppedLogLines += dropNew;
+        queue = queue.slice(dropNew);
+      }
     }
-    state.logLines.push(text);
-    var span = document.createElement('span');
-    span.className = 'console-line' + (cls ? ' ' + cls : '');
-    span.textContent = text;
-    body.appendChild(span);
+
+    var frag = document.createDocumentFragment();
+    for (var i = 0; i < queue.length; i++) {
+      var item = queue[i];
+      state.logLines.push(item.text);
+      var span = document.createElement('span');
+      span.className = 'console-line' + (item.cls ? ' ' + item.cls : '');
+      span.textContent = item.text;
+      frag.appendChild(span);
+    }
+    body.appendChild(frag);
     updateConsoleLineCount();
     if (document.getElementById('autoScrollCheck').checked) {
       body.scrollTop = body.scrollHeight;
     }
   }
 
+  function appendConsoleLine(text, cls) {
+    state.pendingLogs.push({ text: text, cls: cls || '' });
+    if (!state.logRafId) {
+      state.logRafId = window.requestAnimationFrame(flushPendingConsoleLines);
+    }
+  }
+
   function closeDrawer() {
+    if (state.logRafId) {
+      window.cancelAnimationFrame(state.logRafId);
+      state.logRafId = 0;
+    }
+    state.pendingLogs = [];
     if (state.logSource) {
       state.logSource.close();
       state.logSource = null;
@@ -1078,6 +1144,11 @@ tr.clickable:hover td{background:rgba(255,255,255,.025)}
   document.getElementById('drawerMask').addEventListener('click', closeDrawer);
   document.getElementById('drawerCloseBtn').addEventListener('click', closeDrawer);
   document.getElementById('clearLogBtn').addEventListener('click', function () {
+    if (state.logRafId) {
+      window.cancelAnimationFrame(state.logRafId);
+      state.logRafId = 0;
+    }
+    state.pendingLogs = [];
     state.logLines = [];
     state.droppedLogLines = 0;
     document.getElementById('consoleBody').textContent = '';

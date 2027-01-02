@@ -10,16 +10,19 @@ use crate::oskit_runner::{LogHub, OskitRunner, PoolWarmupState};
 use crate::statedb::{now_ms, ClaimDecision, StateDb, DEFAULT_MAX_RETAINED_JOBS};
 use crate::webhook::{webhook_router, WebhookRepoFilter, WebhookState};
 use anyhow::{bail, Result};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::task::{Id as TaskId, JoinSet};
 
 const DEFERRED_JOB_TTL: Duration = Duration::from_secs(600);
 const MAX_DEFERRED_JOBS: usize = 256;
+const JIT_DISPATCH_CONCURRENCY: usize = 16;
+const POOL_PREPARE_CONCURRENCY: usize = 4;
 
 struct DeferredJob {
     job: QueuedJob,
@@ -275,8 +278,20 @@ pub async fn run_daemon_with_hooks(
         }
 
         let mut retry_pools: Vec<PoolConfig> = Vec::new();
+        let prep_sem = Arc::new(Semaphore::new(POOL_PREPARE_CONCURRENCY));
+        let mut prep_futs = FuturesUnordered::new();
         for pool in &cfg.pools {
-            match oskit.prepare_pool(pool).await {
+            let oskit_p = oskit.clone();
+            let pool_c = pool.clone();
+            let sem = prep_sem.clone();
+            prep_futs.push(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                let res = oskit_p.prepare_pool(&pool_c).await;
+                (pool_c, res)
+            });
+        }
+        while let Some((pool, res)) = prep_futs.next().await {
+            match res {
                 Ok(ws) => {
                     let needs_retry = pool.auto_warmup && !ws.ready;
                     warmup_states
@@ -284,7 +299,7 @@ pub async fn run_daemon_with_hooks(
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(pool.name.clone(), ws);
                     if needs_retry {
-                        retry_pools.push(pool.clone());
+                        retry_pools.push(pool);
                     }
                 }
                 Err(err) => {
@@ -303,7 +318,7 @@ pub async fn run_daemon_with_hooks(
                             },
                         );
                     if pool.auto_warmup {
-                        retry_pools.push(pool.clone());
+                        retry_pools.push(pool);
                     }
                 }
             }
@@ -656,6 +671,43 @@ pub async fn run_daemon_with_hooks(
         }
     }
 
+    // 6b. Start optional periodic OSKit sparse storage reclamation loop.
+    if cfg.node.storage_reclaim_interval_secs > 0 && !opts.dry_run && !opts.once {
+        let oskit_reclaim = oskit.clone();
+        let node_name_reclaim = cfg.node.name.clone();
+        let interval_secs = cfg.node.storage_reclaim_interval_secs;
+        let mut reclaim_stop_rx = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    res = reclaim_stop_rx.changed() => {
+                        if res.is_err() || *reclaim_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        match oskit_reclaim.client().storage_reclaim(None).await {
+                            Ok(rep) => {
+                                tracing::info!(
+                                    "[runnerkit:{node_name_reclaim}] OSKit storage reclaim completed: {:?}",
+                                    rep
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "[runnerkit:{node_name_reclaim}] OSKit storage reclaim warning: {err}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     if let Some(tx) = ready_tx {
         let _ = tx.send(BoundAddrs {
             cache_addr: cache_local_addr.to_string(),
@@ -685,6 +737,7 @@ pub async fn run_daemon_with_hooks(
     let mut deferred_jobs = DrrDeferredQueue::new(MAX_DEFERRED_JOBS, DEFERRED_JOB_TTL);
     let mut tasks: JoinSet<u64> = JoinSet::new();
     let mut active_task_jobs: HashMap<TaskId, u64> = HashMap::new();
+    let jit_sem = Arc::new(Semaphore::new(JIT_DISPATCH_CONCURRENCY));
 
     loop {
         if *main_shutdown_rx.borrow() {
@@ -907,57 +960,14 @@ pub async fn run_daemon_with_hooks(
             let runner_name = format_runner_name(&cfg.node.name, &pool.name, job.id);
             let labels = pool.normalized_labels();
 
-            let jit = match gh
-                .generate_jit_config(&job.repo, &runner_name, &labels, "_work")
-                .await
-            {
-                Ok(j) => j,
-                Err(err) => {
-                    tracing::error!(
-                        "[runnerkit:{}] generate-jitconfig failed for {}#{}: {err}",
-                        cfg.node.name,
-                        job.repo,
-                        job.id
-                    );
-                    drop(lease);
-                    let _ = db.record_transient_error(job.id, err.to_string(), now_ms());
-                    continue;
-                }
-            };
-
-            if let Err(err) = db.mark_jit_issued(job.id, &runner_name, now_ms()) {
-                tracing::error!(
-                    "[runnerkit:{}] mark_jit_issued failed for job #{}: {err}",
-                    cfg.node.name,
-                    job.id
-                );
-                db.release_claim(job.id);
-                let _ = db.mark_finished(
-                    job.id,
-                    None,
-                    0,
-                    Some(format!("mark_jit_issued failed: {err}")),
-                    now_ms(),
-                );
-                drop(lease);
-                continue;
-            }
-
-            tracing::info!(
-                "[runnerkit:{}] dispatching job #{} ({}) -> pool {} ({})",
-                cfg.node.name,
-                job.id,
-                job.repo,
-                pool.name,
-                runner_name
-            );
-
             let (cancel_tx, cancel_rx) = watch::channel(false);
             running_cancels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(job.id, cancel_tx);
 
+            let gh_c = gh.clone();
+            let jit_sem_c = jit_sem.clone();
             let oskit_c = oskit.clone();
             let db_c = db.clone();
             let pool_c = pool.clone();
@@ -971,6 +981,81 @@ pub async fn run_daemon_with_hooks(
 
             let abort_handle = tasks.spawn(async move {
                 let _lease = lease; // Released immediately on return or panic, waking scheduler!
+
+                let jit = {
+                    let _jit_permit = jit_sem_c.acquire_owned().await.ok();
+                    if *cancel_rx.borrow() {
+                        cancels_c
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&job.id);
+                        let _ = db_c.mark_finished(
+                            job.id,
+                            None,
+                            0,
+                            Some("cancelled by operator".to_string()),
+                            now_ms(),
+                        );
+                        return job.id;
+                    }
+                    match gh_c
+                        .generate_jit_config(&job.repo, &runner_name, &labels, "_work")
+                        .await
+                    {
+                        Ok(j) => j,
+                        Err(err) => {
+                            tracing::error!(
+                                "[runnerkit:{node_name}] generate-jitconfig failed for {}#{}: {err}",
+                                job.repo,
+                                job.id
+                            );
+                            cancels_c
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&job.id);
+                            let _ = db_c.record_transient_error(job.id, err.to_string(), now_ms());
+                            return job.id;
+                        }
+                    }
+                };
+
+                let mark_jit_res = {
+                    let db_m = db_c.clone();
+                    let rn = runner_name.clone();
+                    let jid = job.id;
+                    tokio::task::spawn_blocking(move || db_m.mark_jit_issued(jid, &rn, now_ms()))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("mark_jit_issued task failed: {e}"))
+                        .and_then(|r| r)
+                };
+                if let Err(err) = mark_jit_res {
+                    tracing::error!(
+                        "[runnerkit:{node_name}] mark_jit_issued failed for job #{}: {err}",
+                        job.id
+                    );
+                    cancels_c
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&job.id);
+                    db_c.release_claim(job.id);
+                    let _ = db_c.mark_finished(
+                        job.id,
+                        None,
+                        0,
+                        Some(format!("mark_jit_issued failed: {err}")),
+                        now_ms(),
+                    );
+                    return job.id;
+                }
+
+                tracing::info!(
+                    "[runnerkit:{node_name}] dispatching job #{} ({}) -> pool {} ({})",
+                    job.id,
+                    job.repo,
+                    pool_c.name,
+                    runner_name
+                );
+
                 let start = Instant::now();
                 let db_started = db_c.clone();
                 let local_src_started = local_src_c.clone();
@@ -1106,6 +1191,12 @@ pub async fn run_daemon_with_hooks(
             &running_cancels,
             &db,
             &cfg.node.name,
+        );
+    }
+    if let Err(err) = db.flush_pending_metrics() {
+        tracing::warn!(
+            "[runnerkit:{}] final statedb metrics flush warning: {err}",
+            cfg.node.name
         );
     }
     tracing::info!("[runnerkit:{}] stopped", cfg.node.name);

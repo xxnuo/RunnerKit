@@ -434,6 +434,8 @@ async fn main() -> Result<()> {
                     runner_cmd: None,
                     env: HashMap::new(),
                     auto_warmup: !no_auto_warmup,
+                    standby_count: 0,
+                    mem_merge: false,
                 };
                 cfg.add_pool(pool)?;
                 cfg.save(&paths.config_file)?;

@@ -394,6 +394,7 @@ async fn cross_node_l2_cache_pull_through_backfill_loop_guard_and_peer_auth() {
             cache_auth_token_env: None,
             cache_pull_through: true,
             control_addr: None,
+            storage_reclaim_interval_secs: 0,
         },
         github: GitHubConfig {
             scope: ScopeMode::Repos,
@@ -431,6 +432,8 @@ async fn cross_node_l2_cache_pull_through_backfill_loop_guard_and_peer_auth() {
             runner_cmd: None,
             env: HashMap::new(),
             auto_warmup: false,
+            standby_count: 0,
+            mem_merge: false,
         }],
     };
     let hub_gh = GitHubClient::with_token(hub_cfg.github.clone(), "tok".into()).unwrap();
@@ -464,6 +467,7 @@ async fn cross_node_l2_cache_pull_through_backfill_loop_guard_and_peer_auth() {
             cache_auth_token_env: None,
             cache_pull_through: true,
             control_addr: None,
+            storage_reclaim_interval_secs: 0,
         },
         github: GitHubConfig {
             scope: ScopeMode::Repos,
@@ -501,6 +505,8 @@ async fn cross_node_l2_cache_pull_through_backfill_loop_guard_and_peer_auth() {
             runner_cmd: None,
             env: HashMap::new(),
             auto_warmup: false,
+            standby_count: 0,
+            mem_merge: false,
         }],
     };
     let worker_gh = GitHubClient::with_token(worker_cfg.github.clone(), "tok".into()).unwrap();
@@ -783,6 +789,7 @@ async fn ops_control_plane_drain_manual_warmup_and_cancel_running_job_e2e() {
             cache_auth_token_env: None,
             cache_pull_through: true,
             control_addr: None,
+            storage_reclaim_interval_secs: 0,
         },
         github: GitHubConfig {
             scope: ScopeMode::Repos,
@@ -813,6 +820,8 @@ async fn ops_control_plane_drain_manual_warmup_and_cancel_running_job_e2e() {
             runner_cmd: None,
             env: HashMap::new(),
             auto_warmup: false,
+            standby_count: 0,
+            mem_merge: false,
         }],
     };
     let gh_client = GitHubClient::with_token(cfg.github.clone(), "tok".into()).unwrap();

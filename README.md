@@ -82,6 +82,7 @@ reserve_memory_mib = 4096
 local_actions_cache_max_gb = 80
 cache_listen_addr = "0.0.0.0:17880"
 cache_advertise_host = "host.oskit.internal"
+storage_reclaim_interval_secs = 0            # 可选：周期调用 OSKit sparse 空间回收（秒，0 为禁用）
 
 [github]
 scope = "repos"                              # "all" | "org" | "repos"
@@ -109,6 +110,8 @@ max_concurrency = 2
 toolchain_volume = "rk-toolchain-linux-amd64"
 toolchain_size_gb = 64
 auto_warmup = true
+standby_count = 0                            # 可选：向 OSKit 预置暂停态热待命 VM 池数量（0 为禁用）
+mem_merge = false                            # 可选：Linux 启用 KSM 内存去重（注入 io.oskit.mem_merge=true）
 ```
 
 远程 Worker 节点只需将 `fleet.role` 设为 `"worker"`，配置 `hub_url`、`advertise_url` 及相同的 `RUNNERKIT_FLEET_TOKEN` 即可自动并入 Hub 面板并支持跨节点实时日志流。

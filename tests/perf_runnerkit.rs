@@ -1156,6 +1156,7 @@ async fn perf_scheduler_burst_dispatch() {
             cache_auth_token_env: None,
             cache_pull_through: false,
             control_addr: None,
+            storage_reclaim_interval_secs: 0,
         },
         github: GitHubConfig {
             scope: ScopeMode::Repos,
@@ -1190,6 +1191,8 @@ async fn perf_scheduler_burst_dispatch() {
             runner_cmd: None,
             env: HashMap::new(),
             auto_warmup: false,
+            standby_count: 0,
+            mem_merge: false,
         }],
     };
 
@@ -1555,6 +1558,7 @@ async fn perf_dashboard_sse_and_overview() {
         cache_auth_token_env: None,
         cache_pull_through: false,
         control_addr: None,
+        storage_reclaim_interval_secs: 0,
     };
     let budget_notify = Arc::new(Notify::new());
     let budget = ResourceBudget::with_probe(
@@ -1581,6 +1585,8 @@ async fn perf_dashboard_sse_and_overview() {
         runner_cmd: None,
         env: HashMap::new(),
         auto_warmup: false,
+        standby_count: 0,
+        mem_merge: false,
     };
     let (warmup_tx, _warmup_rx) = mpsc::channel(16);
     let local_src = LocalNodeSource {

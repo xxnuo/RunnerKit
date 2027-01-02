@@ -423,6 +423,7 @@ async fn fleet_hub_worker_auth_aggregation_sse_logs_and_cache_prune() {
             cache_auth_token_env: None,
             cache_pull_through: true,
             control_addr: None,
+            storage_reclaim_interval_secs: 0,
         },
         github: GitHubConfig {
             scope: ScopeMode::Repos,
@@ -469,6 +470,8 @@ async fn fleet_hub_worker_auth_aggregation_sse_logs_and_cache_prune() {
             runner_cmd: None,
             env: HashMap::new(),
             auto_warmup: true,
+            standby_count: 0,
+            mem_merge: false,
         }],
     };
 

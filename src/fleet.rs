@@ -8,9 +8,23 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, watch, Notify};
+
+static WAKEUP_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+
+fn shared_wakeup_client() -> &'static Client {
+    WAKEUP_HTTP_CLIENT.get_or_init(|| {
+        Client::builder()
+            .timeout(Duration::from_secs(3))
+            .tcp_nodelay(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
 
 pub const MAX_HEARTBEAT_RECENT_JOBS: usize = 50;
 pub const OFFLINE_NODE_EVICT_MS: i64 = 3_600_000;
@@ -507,6 +521,7 @@ pub struct FleetRegistry {
     node_ttl_ms: i64,
     inner: Arc<Mutex<RegistryInner>>,
     events_tx: broadcast::Sender<()>,
+    version: Arc<AtomicU64>,
 }
 
 impl FleetRegistry {
@@ -523,7 +538,20 @@ impl FleetRegistry {
                 repo_affinity: HashMap::new(),
             })),
             events_tx,
+            version: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .nodes
+            .len()
     }
 
     pub fn hub_node(&self) -> &str {
@@ -539,6 +567,7 @@ impl FleetRegistry {
     }
 
     pub fn notify_changed(&self) {
+        self.version.fetch_add(1, Ordering::AcqRel);
         let _ = self.events_tx.send(());
     }
 
@@ -588,9 +617,8 @@ impl FleetRegistry {
         if payload.sent_at_ms <= 0 {
             payload.sent_at_ms = ts_ms;
         }
-        let key = payload.node_name.clone();
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // Refresh `(repo, platform) -> (node_name, last_success_ms)` affinity table from completed jobs.
+        // Precompute affinity entries before acquiring the registry mutex to minimize lock hold time.
+        let mut affinity_updates: Vec<((String, String), i64)> = Vec::new();
         for rec in &payload.recent_jobs {
             if rec.state == JobState::Completed && rec.exit_code == Some(0) && !rec.repo.is_empty()
             {
@@ -606,28 +634,36 @@ impl FleetRegistry {
                     )
                 };
                 let finished_ts = rec.finished_at_ms.unwrap_or(rec.discovered_at_ms);
-                let aff_key = (rec.repo.to_ascii_lowercase(), plat_key);
-                let replace = guard
+                affinity_updates.push(((rec.repo.to_ascii_lowercase(), plat_key), finished_ts));
+            }
+        }
+        let key = payload.node_name.clone();
+        let node_name_for_aff = payload.node_name.clone();
+        let stored_payload = payload.clone();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (aff_key, finished_ts) in affinity_updates {
+            let replace = guard
+                .repo_affinity
+                .get(&aff_key)
+                .map(|(_, prev_ts)| finished_ts >= *prev_ts)
+                .unwrap_or(true);
+            if replace {
+                guard
                     .repo_affinity
-                    .get(&aff_key)
-                    .map(|(_, prev_ts)| finished_ts >= *prev_ts)
-                    .unwrap_or(true);
-                if replace {
-                    guard
-                        .repo_affinity
-                        .insert(aff_key, (payload.node_name.clone(), finished_ts));
-                }
+                    .insert(aff_key, (node_name_for_aff.clone(), finished_ts));
             }
         }
         guard.nodes.insert(
             key,
             StoredNode {
-                payload: payload.clone(),
+                payload: stored_payload,
                 is_local,
                 last_heartbeat_ms: ts_ms,
             },
         );
         Self::evict_stale_offline_locked(&mut guard, ts_ms, OFFLINE_NODE_EVICT_MS);
+        drop(guard);
+        self.version.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn repo_affinity(&self, repo: &str, platform: &str) -> Option<(String, i64)> {
@@ -1112,13 +1148,7 @@ pub fn spawn_hub_wakeup_push(
     if targets.is_empty() {
         return;
     }
-    let Ok(client) = Client::builder()
-        .timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
-        return;
-    };
+    let client = shared_wakeup_client().clone();
     for (node_name, base_url) in targets {
         let Ok(clean_base) = validate_advertise_url(&base_url) else {
             tracing::warn!(
@@ -1175,6 +1205,7 @@ pub async fn run_worker_heartbeat_loop<F>(
 {
     let client = match Client::builder()
         .timeout(Duration::from_secs(5))
+        .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::none())
         .build()
     {

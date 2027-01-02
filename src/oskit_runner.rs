@@ -5,15 +5,15 @@ use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use oskit_client::{
-    ContainerCreateRequest, Endpoint, HostConfig, OskitClient, StreamType, VolumeCreateRequest,
-    WarmupRequest,
+    ContainerCreateRequest, Endpoint, HostConfig, OskitClient, StandbyPoolSpec, StreamType,
+    VolumeCreateRequest, WarmupRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{broadcast, watch};
 
 pub const POSIX_CACHE_HOOK_PATH: &str = "/tmp/rk-cache-hook.cjs";
@@ -21,7 +21,6 @@ pub const WINDOWS_CACHE_HOOK_PATH: &str = r"C:\Windows\Temp\rk-cache-hook.cjs";
 pub const POSIX_JOB_HOOK_PATH: &str = "/tmp/rk-job-started.sh";
 pub const WINDOWS_JOB_HOOK_PATH: &str = r"C:\Windows\Temp\rk-job-started.cmd";
 pub const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
-const LOG_FLUSH_BATCH_BYTES: usize = 16 * 1024;
 
 /// Zero-dependency CommonJS preload script loaded via `NODE_OPTIONS=--require <path>`.
 /// Restores `ACTIONS_CACHE_URL`, `ACTIONS_RESULTS_URL`, and `ACTIONS_RUNTIME_TOKEN`
@@ -246,6 +245,7 @@ impl OskitRunner {
         }
 
         if !pool.auto_warmup && !manual_trigger {
+            self.configure_standby_pool(pool).await;
             return Ok(PoolWarmupState {
                 ready: false,
                 last_error: None,
@@ -292,7 +292,7 @@ impl OskitRunner {
             memory_mib: Some(pool.memory_mib),
             force: false,
         };
-        match self.client.warmup_snapshot(&warmup_req).await {
+        let state = match self.client.warmup_snapshot(&warmup_req).await {
             Ok(resp) => {
                 tracing::info!(
                     "[pool:{}] snapshot ready: {} (reused={})",
@@ -300,10 +300,10 @@ impl OskitRunner {
                     resp.snapshot_id,
                     resp.reused
                 );
-                Ok(PoolWarmupState {
+                PoolWarmupState {
                     ready: true,
                     last_error: None,
-                })
+                }
             }
             Err(err) => {
                 tracing::warn!(
@@ -315,10 +315,43 @@ impl OskitRunner {
                     Some(pe) => format!("{pe}; warmup_snapshot failed: {err}"),
                     None => format!("warmup_snapshot failed: {err}"),
                 };
-                Ok(PoolWarmupState {
+                PoolWarmupState {
                     ready: false,
                     last_error: Some(msg),
-                })
+                }
+            }
+        };
+        self.configure_standby_pool(pool).await;
+        Ok(state)
+    }
+
+    async fn configure_standby_pool(&self, pool: &PoolConfig) {
+        if pool.standby_count == 0 {
+            return;
+        }
+        let spec = StandbyPoolSpec {
+            image: pool.image.clone(),
+            count: pool.standby_count,
+            cpus: Some(pool.cpus),
+            memory_mib: Some(pool.memory_mib),
+            mem_merge: pool.mem_merge,
+        };
+        match self.client.set_standby_pool(&spec).await {
+            Ok(st) => {
+                tracing::info!(
+                    "[pool:{}] configured OSKit standby pool (target={}, ready={}, mem_merge={})",
+                    pool.name,
+                    st.target_count,
+                    st.ready_count,
+                    pool.mem_merge
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "[pool:{}] set_standby_pool (count={}) warning: {err}",
+                    pool.name,
+                    pool.standby_count
+                );
             }
         }
     }
@@ -360,6 +393,9 @@ impl OskitRunner {
 
         let mut labels = HashMap::new();
         labels.insert("io.oskit.ephemeral".to_string(), "true".to_string());
+        if pool.mem_merge {
+            labels.insert("io.oskit.mem_merge".to_string(), "true".to_string());
+        }
         labels.insert("io.runnerkit.managed".to_string(), "true".to_string());
         labels.insert("io.runnerkit.node".to_string(), self.node_name.clone());
         labels.insert("io.runnerkit.pool".to_string(), pool.name.clone());
@@ -632,7 +668,7 @@ async fn stream_container_logs(
     log_path: &Path,
     tx: broadcast::Sender<(u64, String)>,
 ) {
-    let Ok(mut file) = tokio::fs::OpenOptions::new()
+    let Ok(file) = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
@@ -641,6 +677,7 @@ async fn stream_container_logs(
     else {
         return;
     };
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
 
     let Ok(mut stream) = client
         .container_logs(container_id, true, true, true, None)
@@ -664,30 +701,40 @@ async fn stream_container_logs(
         let chunk = String::from_utf8_lossy(&frame.data);
         line_buf.push_str(&chunk);
 
-        while let Some(pos) = line_buf.find('\n') {
-            let line = line_buf[..=pos].to_string();
-            line_buf.drain(..=pos);
-            let formatted = format_capped_log_line(prefix, &line);
-            let _ = file.write_all(formatted.as_bytes()).await;
+        let mut cursor = 0usize;
+        while let Some(rel_pos) = line_buf[cursor..].find('\n') {
+            let end = cursor + rel_pos + 1;
+            let formatted = format_capped_log_line(prefix, &line_buf[cursor..end]);
+            let _ = writer.write_all(formatted.as_bytes()).await;
             unflushed_bytes = unflushed_bytes.saturating_add(formatted.len());
             written_offset = written_offset.saturating_add(formatted.len() as u64);
             let _ = tx.send((written_offset, formatted));
+            cursor = end;
         }
 
         // Guard against unbounded single-line memory growth (e.g. `\r` progress bar floods).
-        while line_buf.len() > MAX_LOG_LINE_BYTES {
-            let split_at = floor_char_boundary(&line_buf, MAX_LOG_LINE_BYTES);
-            let piece = line_buf[..split_at].to_string();
-            line_buf.drain(..split_at);
+        while line_buf.len().saturating_sub(cursor) > MAX_LOG_LINE_BYTES {
+            let rem = &line_buf[cursor..];
+            let split_at = floor_char_boundary(rem, MAX_LOG_LINE_BYTES);
+            let piece = &rem[..split_at];
             let formatted = format!("{prefix}{piece} [truncated]\n");
-            let _ = file.write_all(formatted.as_bytes()).await;
+            let _ = writer.write_all(formatted.as_bytes()).await;
             unflushed_bytes = unflushed_bytes.saturating_add(formatted.len());
             written_offset = written_offset.saturating_add(formatted.len() as u64);
             let _ = tx.send((written_offset, formatted));
+            cursor += split_at;
         }
 
-        if unflushed_bytes >= LOG_FLUSH_BATCH_BYTES {
-            let _ = file.flush().await;
+        if cursor > 0 {
+            if cursor >= line_buf.len() {
+                line_buf.clear();
+            } else {
+                line_buf.drain(..cursor);
+            }
+        }
+
+        if unflushed_bytes > 0 {
+            let _ = writer.flush().await;
             unflushed_bytes = 0;
         }
     }
@@ -697,11 +744,11 @@ async fn stream_container_logs(
         if !tail.ends_with('\n') {
             tail.push('\n');
         }
-        let _ = file.write_all(tail.as_bytes()).await;
+        let _ = writer.write_all(tail.as_bytes()).await;
         written_offset = written_offset.saturating_add(tail.len() as u64);
         let _ = tx.send((written_offset, tail));
     }
-    let _ = file.flush().await;
+    let _ = writer.flush().await;
 }
 
 fn prefix_empty() -> &'static str {
@@ -1149,6 +1196,8 @@ mod tests {
             runner_cmd: None,
             env: HashMap::new(),
             auto_warmup: false,
+            standby_count: 0,
+            mem_merge: false,
         };
         let tricky_jit = "eyJ0b2tlbiI6ImEmYnxjXCJkJ2UiLCJubCI6ImExXG5iMiJ9==";
         let cmd = resolve_runner_cmd(&pool, tricky_jit);
@@ -1207,6 +1256,8 @@ mod tests {
                 runner_cmd: None,
                 env: HashMap::new(),
                 auto_warmup: false,
+                standby_count: 0,
+                mem_merge: false,
             };
             let cmd = resolve_runner_cmd(&pool, "jit-token");
             assert_eq!(cmd[0], "/bin/sh");
@@ -1229,6 +1280,78 @@ mod tests {
         assert_eq!(
             ohos_env.get("OHPM_CACHE_DIR").map(String::as_str),
             Some("/cache/ohpm")
+        );
+    }
+
+    #[test]
+    fn build_container_request_injects_mem_merge_label_when_enabled() {
+        let tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".tmp")
+            .join(format!("oskit-req-test-{}", uuid::Uuid::new_v4()));
+        let paths = RuntimePaths::from_home(&tmp, None);
+        let runner = OskitRunner::connect(
+            Some("http://127.0.0.1:2375"),
+            "node-test".into(),
+            paths,
+            LogHub::new(),
+        )
+        .unwrap();
+        let job = QueuedJob {
+            id: 99,
+            run_id: 1,
+            repo: "org/repo".into(),
+            name: "build".into(),
+            labels: vec!["self-hosted".into(), "linux".into()],
+            html_url: String::new(),
+        };
+
+        let mut pool = PoolConfig {
+            name: "linux-ksm".into(),
+            platform: Some(PoolPlatform::Linux),
+            image: "oskit/rk-linux:latest".into(),
+            labels: vec!["self-hosted".into(), "linux".into()],
+            cpus: 2,
+            memory_mib: 2048,
+            disk_gb: None,
+            max_concurrency: 2,
+            toolchain_volume: "vol".into(),
+            toolchain_size_gb: 16,
+            runner_cmd: None,
+            env: HashMap::new(),
+            auto_warmup: false,
+            standby_count: 2,
+            mem_merge: false,
+        };
+        let req_off = runner.build_container_request(
+            &pool,
+            &job,
+            "rk-node-99",
+            "jit",
+            "http://host.oskit.internal:17880",
+            "tok",
+        );
+        assert!(req_off
+            .labels
+            .as_ref()
+            .and_then(|m| m.get("io.oskit.mem_merge"))
+            .is_none());
+
+        pool.mem_merge = true;
+        let req_on = runner.build_container_request(
+            &pool,
+            &job,
+            "rk-node-99",
+            "jit",
+            "http://host.oskit.internal:17880",
+            "tok",
+        );
+        assert_eq!(
+            req_on
+                .labels
+                .as_ref()
+                .and_then(|m| m.get("io.oskit.mem_merge"))
+                .map(String::as_str),
+            Some("true")
         );
     }
 }

@@ -104,6 +104,7 @@ pub struct GitHubClient {
     cfg: GitHubConfig,
     api_base: String,
     token: Arc<RwLock<String>>,
+    auth_header: Arc<RwLock<HeaderValue>>,
     etags: Arc<Mutex<HashMap<String, String>>>,
     rate_limited_until: Arc<Mutex<Option<Instant>>>,
     rate_limit_remaining: Arc<Mutex<Option<u64>>>,
@@ -116,13 +117,29 @@ impl GitHubClient {
     }
 
     pub fn with_token(cfg: GitHubConfig, token: String) -> Result<Self> {
-        let http = Client::builder().timeout(Duration::from_secs(25)).build()?;
+        let mut default_headers = HeaderMap::new();
+        default_headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/vnd.github+json"),
+        );
+        default_headers.insert(
+            "X-GitHub-Api-Version",
+            HeaderValue::from_static("2022-11-28"),
+        );
+        default_headers.insert(USER_AGENT, HeaderValue::from_static("RunnerKit/0.2"));
+        let auth_val = HeaderValue::from_str(&format!("Bearer {token}"))?;
+        let http = Client::builder()
+            .timeout(Duration::from_secs(25))
+            .tcp_nodelay(true)
+            .default_headers(default_headers)
+            .build()?;
         let api_base = cfg.api_base().to_string();
         Ok(Self {
             http,
             cfg,
             api_base,
             token: Arc::new(RwLock::new(token)),
+            auth_header: Arc::new(RwLock::new(auth_val)),
             etags: Arc::new(Mutex::new(HashMap::new())),
             rate_limited_until: Arc::new(Mutex::new(None)),
             rate_limit_remaining: Arc::new(Mutex::new(None)),
@@ -131,7 +148,9 @@ impl GitHubClient {
 
     pub async fn refresh_token(&self) -> Result<()> {
         let token = resolve_token(&self.cfg).await?;
+        let auth_val = HeaderValue::from_str(&format!("Bearer {token}"))?;
         *self.token.write().unwrap_or_else(|e| e.into_inner()) = token;
+        *self.auth_header.write().unwrap_or_else(|e| e.into_inner()) = auth_val;
         Ok(())
     }
 
@@ -275,21 +294,13 @@ impl GitHubClient {
     }
 
     fn base_headers(&self) -> Result<HeaderMap> {
-        let token = self.token.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut h = HeaderMap::new();
-        h.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {token}"))?,
-        );
-        h.insert(
-            ACCEPT,
-            HeaderValue::from_static("application/vnd.github+json"),
-        );
-        h.insert(
-            "X-GitHub-Api-Version",
-            HeaderValue::from_static("2022-11-28"),
-        );
-        h.insert(USER_AGENT, HeaderValue::from_static("RunnerKit/0.2"));
+        let auth = self
+            .auth_header
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut h = HeaderMap::with_capacity(2);
+        h.insert(AUTHORIZATION, auth);
         Ok(h)
     }
 
@@ -607,67 +618,87 @@ impl GitHubClient {
             .unwrap_or_else(|e| e.into_inner())
             .remove(repo);
 
-        let mut queued = Vec::new();
+        #[derive(Deserialize)]
+        struct JobsResp {
+            jobs: Vec<JobItem>,
+        }
+        #[derive(Deserialize)]
+        struct JobItem {
+            id: u64,
+            name: String,
+            status: String,
+            labels: Vec<String>,
+            html_url: Option<String>,
+        }
+
+        let sem = Arc::new(Semaphore::new(4));
+        let mut futs = FuturesUnordered::new();
         for run_id in active_runs {
-            if self.rate_limit_backoff_remaining().is_some() {
-                break;
-            }
-            let jobs_url = format!(
-                "{}/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100",
-                self.api_base
-            );
-            let Ok(resp) = self
-                .http
-                .get(&jobs_url)
-                .headers(self.base_headers()?)
-                .send()
-                .await
-            else {
-                continue;
-            };
-            let j_status = resp.status();
-            let j_headers = resp.headers().clone();
-            if j_status == StatusCode::FORBIDDEN || j_status == StatusCode::TOO_MANY_REQUESTS {
-                let body = resp.text().await.unwrap_or_default();
-                if let Some(backoff) = self.record_rate_limit_headers(j_status, &j_headers, &body) {
+            let client = self.clone();
+            let repo_owned = repo.to_string();
+            let sem = sem.clone();
+            futs.push(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                if client.rate_limit_backoff_remaining().is_some() {
+                    return Ok(Vec::new());
+                }
+                let jobs_url = format!(
+                    "{}/repos/{repo_owned}/actions/runs/{run_id}/jobs?filter=latest&per_page=100",
+                    client.api_base
+                );
+                let Ok(resp) = client
+                    .http
+                    .get(&jobs_url)
+                    .headers(client.base_headers()?)
+                    .send()
+                    .await
+                else {
+                    return Ok(Vec::new());
+                };
+                let j_status = resp.status();
+                let j_headers = resp.headers().clone();
+                if j_status == StatusCode::FORBIDDEN || j_status == StatusCode::TOO_MANY_REQUESTS {
+                    let body = resp.text().await.unwrap_or_default();
+                    if let Some(backoff) =
+                        client.record_rate_limit_headers(j_status, &j_headers, &body)
+                    {
+                        bail!(
+                            "list jobs for {repo_owned} run {run_id}: HTTP {j_status} rate-limited (backoff {}s)",
+                            backoff.as_secs()
+                        );
+                    }
                     bail!(
-                        "list jobs for {repo} run {run_id}: HTTP {j_status} rate-limited (backoff {}s)",
-                        backoff.as_secs()
+                        "list jobs for {repo_owned} run {run_id}: HTTP {j_status} forbidden: {body}"
                     );
                 }
-                bail!("list jobs for {repo} run {run_id}: HTTP {j_status} forbidden: {body}");
-            }
-            if !j_status.is_success() {
-                continue;
-            }
-            self.record_rate_limit_headers(j_status, &j_headers, "");
-            #[derive(Deserialize)]
-            struct JobsResp {
-                jobs: Vec<JobItem>,
-            }
-            #[derive(Deserialize)]
-            struct JobItem {
-                id: u64,
-                name: String,
-                status: String,
-                labels: Vec<String>,
-                html_url: Option<String>,
-            }
-            let Ok(jobs_body) = resp.json::<JobsResp>().await else {
-                continue;
-            };
-            for job in jobs_body.jobs {
-                if job.status.eq_ignore_ascii_case("queued") {
-                    queued.push(QueuedJob {
-                        id: job.id,
-                        run_id,
-                        repo: repo.to_string(),
-                        name: job.name,
-                        labels: job.labels,
-                        html_url: job.html_url.unwrap_or_default(),
-                    });
+                if !j_status.is_success() {
+                    return Ok(Vec::new());
                 }
-            }
+                client.record_rate_limit_headers(j_status, &j_headers, "");
+                let Ok(jobs_body) = resp.json::<JobsResp>().await else {
+                    return Ok(Vec::new());
+                };
+                let mut run_queued = Vec::new();
+                for job in jobs_body.jobs {
+                    if job.status.eq_ignore_ascii_case("queued") {
+                        run_queued.push(QueuedJob {
+                            id: job.id,
+                            run_id,
+                            repo: repo_owned.clone(),
+                            name: job.name,
+                            labels: job.labels,
+                            html_url: job.html_url.unwrap_or_default(),
+                        });
+                    }
+                }
+                Ok(run_queued)
+            });
+        }
+
+        let mut queued = Vec::new();
+        while let Some(res) = futs.next().await {
+            let mut batch = res?;
+            queued.append(&mut batch);
         }
         Ok(queued)
     }

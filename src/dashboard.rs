@@ -27,7 +27,7 @@ use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io::SeekFrom;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 use tokio::sync::broadcast::error::RecvError;
@@ -37,6 +37,15 @@ const DASHBOARD_HTML: &str = include_str!("ui/dashboard.html");
 const GIB: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_LOG_TAIL_BYTES: u64 = 512 * 1024;
 pub const MAX_LOG_TAIL_BYTES: u64 = 8 * 1024 * 1024;
+const OVERVIEW_COALESCE_WINDOW: Duration = Duration::from_millis(250);
+const OVERVIEW_IDLE_TICK: Duration = Duration::from_secs(2);
+
+struct CachedOverview {
+    computed_at: Instant,
+    node_count: usize,
+    json: Arc<String>,
+    bytes: Bytes,
+}
 
 #[derive(Clone)]
 pub struct LocalNodeSource {
@@ -183,6 +192,8 @@ pub struct DashboardState {
     pub stream_client: Client,
     overview_tx: Arc<watch::Sender<Arc<String>>>,
     broadcaster_started: Arc<AtomicBool>,
+    overview_cache: Arc<RwLock<Option<CachedOverview>>>,
+    overview_compute_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DashboardState {
@@ -195,11 +206,13 @@ impl DashboardState {
     ) -> Self {
         let http_client = Client::builder()
             .timeout(Duration::from_secs(10))
+            .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
         let stream_client = Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
@@ -220,7 +233,84 @@ impl DashboardState {
             stream_client,
             overview_tx: Arc::new(overview_tx),
             broadcaster_started: Arc::new(AtomicBool::new(false)),
+            overview_cache: Arc::new(RwLock::new(None)),
+            overview_compute_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    pub fn invalidate_overview_cache(&self) {
+        *self
+            .overview_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    async fn get_cached_overview(&self) -> (Arc<String>, Bytes) {
+        let cur_nodes = self.registry.node_count();
+        {
+            let guard = self
+                .overview_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref c) = *guard {
+                if c.computed_at.elapsed() < OVERVIEW_COALESCE_WINDOW && c.node_count == cur_nodes {
+                    return (c.json.clone(), c.bytes.clone());
+                }
+            }
+        }
+
+        let _compute_guard = self.overview_compute_lock.lock().await;
+        let cur_nodes = self.registry.node_count();
+        {
+            let guard = self
+                .overview_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref c) = *guard {
+                if c.computed_at.elapsed() < OVERVIEW_COALESCE_WINDOW && c.node_count == cur_nodes {
+                    return (c.json.clone(), c.bytes.clone());
+                }
+            }
+        }
+
+        self.refresh_local_snapshot().await;
+        let raw = serde_json::to_string(&self.registry.overview(now_ms())).unwrap_or_default();
+        let bytes = Bytes::copy_from_slice(raw.as_bytes());
+        let data = Arc::new(raw);
+        let updated_nodes = self.registry.node_count();
+        *self
+            .overview_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(CachedOverview {
+            computed_at: Instant::now(),
+            node_count: updated_nodes,
+            json: data.clone(),
+            bytes: bytes.clone(),
+        });
+        (data, bytes)
+    }
+
+    async fn get_cached_overview_json(&self) -> Arc<String> {
+        self.get_cached_overview().await.0
+    }
+
+    async fn compute_fresh_overview_json(&self) -> Arc<String> {
+        let _compute_guard = self.overview_compute_lock.lock().await;
+        self.refresh_local_snapshot().await;
+        let raw = serde_json::to_string(&self.registry.overview(now_ms())).unwrap_or_default();
+        let bytes = Bytes::copy_from_slice(raw.as_bytes());
+        let data = Arc::new(raw);
+        let updated_nodes = self.registry.node_count();
+        *self
+            .overview_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(CachedOverview {
+            computed_at: Instant::now(),
+            node_count: updated_nodes,
+            json: data.clone(),
+            bytes,
+        });
+        data
     }
 
     pub fn with_auth_read(mut self, auth_read: bool) -> Self {
@@ -255,30 +345,52 @@ impl DashboardState {
         let state = self.clone();
         tokio::spawn(async move {
             let mut rx = state.registry.subscribe_events();
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            ticker.tick().await;
+            let mut idle_ticker = tokio::time::interval(OVERVIEW_IDLE_TICK);
+            idle_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            idle_ticker.tick().await;
+
+            let mut dirty = false;
+            let mut last_broadcast_version = state.registry.version();
+            let debounce = tokio::time::sleep(OVERVIEW_COALESCE_WINDOW);
+            tokio::pin!(debounce);
+
             loop {
                 tokio::select! {
-                    _ = ticker.tick() => {
+                    _ = &mut debounce, if dirty => {
+                        dirty = false;
                         if state.overview_tx.receiver_count() == 0 {
                             continue;
                         }
+                        let data = state.compute_fresh_overview_json().await;
+                        last_broadcast_version = state.registry.version();
+                        let _ = state.overview_tx.send(data);
+                    }
+                    _ = idle_ticker.tick() => {
+                        if state.overview_tx.receiver_count() == 0 || dirty {
+                            continue;
+                        }
+                        let before_ver = state.registry.version();
                         state.refresh_local_snapshot().await;
-                        let data = serde_json::to_string(&state.registry.overview(now_ms()))
-                            .unwrap_or_default();
-                        let _ = state.overview_tx.send(Arc::new(data));
+                        let after_ver = state.registry.version();
+                        if after_ver != last_broadcast_version || after_ver != before_ver {
+                            let data = state.compute_fresh_overview_json().await;
+                            last_broadcast_version = state.registry.version();
+                            let _ = state.overview_tx.send(data);
+                        }
                     }
                     res = rx.recv() => {
                         match res {
-                            Ok(()) => {
+                            Ok(()) | Err(RecvError::Lagged(_)) => {
                                 if state.overview_tx.receiver_count() == 0 {
                                     continue;
                                 }
-                                let data = serde_json::to_string(&state.registry.overview(now_ms()))
-                                    .unwrap_or_default();
-                                let _ = state.overview_tx.send(Arc::new(data));
+                                if !dirty {
+                                    dirty = true;
+                                    debounce
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + OVERVIEW_COALESCE_WINDOW);
+                                }
                             }
-                            Err(RecvError::Lagged(_)) => continue,
                             Err(RecvError::Closed) => break,
                         }
                     }
@@ -512,9 +624,14 @@ async fn handle_overview(
     if !state.verify_read_auth(&headers, auth.token.as_deref()) {
         return unauthorized("missing or invalid dashboard token");
     }
-    state.refresh_local_snapshot().await;
-    let overview = state.registry.overview(now_ms());
-    (StatusCode::OK, Json(overview)).into_response()
+    let (_, bytes) = state.get_cached_overview().await;
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
 }
 
 async fn handle_nodes(
@@ -679,6 +796,7 @@ async fn handle_cache_prune(
 
     match result {
         Ok(res) => {
+            state.invalidate_overview_cache();
             state.refresh_local_snapshot().await;
             state.registry.notify_changed();
             (StatusCode::OK, Json(res)).into_response()
@@ -700,11 +818,9 @@ async fn handle_events_stream(
         return unauthorized("missing or invalid dashboard token");
     }
     state.ensure_overview_broadcaster();
-    state.refresh_local_snapshot().await;
-    let initial =
-        Arc::new(serde_json::to_string(&state.registry.overview(now_ms())).unwrap_or_default());
-    let _ = state.overview_tx.send(initial.clone());
+    // Subscribe BEFORE fetching initial frame; never broadcast `initial` to existing clients.
     let rx = state.overview_tx.subscribe();
+    let initial = state.get_cached_overview_json().await;
 
     let s = stream::unfold((rx, Some(initial)), |(mut rx, mut first)| async move {
         if let Some(json_str) = first.take() {
@@ -873,6 +989,7 @@ async fn apply_local_drain(state: &DashboardState, draining: bool) -> Response {
                 src.scheduler_wakeup.notify_one();
             }
             src.fleet_change_notify.notify_one();
+            state.invalidate_overview_cache();
             state.refresh_local_snapshot().await;
             state.registry.notify_changed();
             (
@@ -887,6 +1004,7 @@ async fn apply_local_drain(state: &DashboardState, draining: bool) -> Response {
         }
         LocalSource::Control(src) => match src.client.set_draining(draining).await {
             Ok(val) => {
+                state.invalidate_overview_cache();
                 state.refresh_local_snapshot().await;
                 state.registry.notify_changed();
                 (
@@ -1487,23 +1605,26 @@ async fn serve_local_logs_static(local: &LocalSource, job_id: u64, tail_bytes: u
         }
         LocalSource::Control(src) => {
             let cap = tail_bytes.min(MAX_LOG_TAIL_BYTES) as usize;
-            let mut ring: VecDeque<u8> = VecDeque::with_capacity(cap.min(64 * 1024));
+            let mut ring: Vec<u8> = Vec::with_capacity(cap.min(64 * 1024));
             match src
                 .client
-                .stream_logs(job_id, false, |chunk| {
-                    for &b in chunk {
-                        if ring.len() >= cap {
-                            ring.pop_front();
+                .stream_logs_with_tail(job_id, false, Some(tail_bytes), |chunk| {
+                    if chunk.len() >= cap {
+                        ring.clear();
+                        ring.extend_from_slice(&chunk[chunk.len() - cap..]);
+                    } else {
+                        let new_len = ring.len().saturating_add(chunk.len());
+                        if new_len > cap {
+                            ring.drain(..new_len - cap);
                         }
-                        ring.push_back(b);
+                        ring.extend_from_slice(chunk);
                     }
                     Ok(())
                 })
                 .await
             {
                 Ok(()) => {
-                    let bytes: Vec<u8> = ring.into_iter().collect();
-                    let mut resp = Response::new(Body::from(bytes));
+                    let mut resp = Response::new(Body::from(ring));
                     *resp.status_mut() = StatusCode::OK;
                     resp.headers_mut().insert(
                         header::CONTENT_TYPE,
@@ -1648,33 +1769,47 @@ async fn serve_local_logs_sse(
             tokio::spawn(async move {
                 let mut offset = 0u64;
                 let mut buf = String::new();
-                let mut pending_events: Vec<Event> = Vec::new();
-                let res = client
-                    .stream_logs(job_id, true, |chunk| {
-                        let text = String::from_utf8_lossy(chunk);
+                let res: anyhow::Result<()> = async {
+                    let mut resp = client
+                        .open_logs_response(job_id, true, Some(tail_bytes))
+                        .await?;
+                    let mut raw_buf = vec![0u8; 64 * 1024];
+                    loop {
+                        let n = resp.body.read(&mut raw_buf).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        let text = String::from_utf8_lossy(&raw_buf[..n]);
                         buf.push_str(&text);
-                        while let Some(pos) = buf.find('\n') {
-                            let line = buf[..=pos].to_string();
-                            buf.drain(..=pos);
+                        let mut cursor = 0usize;
+                        while let Some(rel_pos) = buf[cursor..].find('\n') {
+                            let end = cursor + rel_pos + 1;
+                            let line = &buf[cursor..end];
                             offset = offset.saturating_add(line.len() as u64);
                             if offset > skip_before {
                                 let data = json!({ "offset": offset, "line": line }).to_string();
-                                pending_events.push(
-                                    Event::default()
-                                        .id(offset.to_string())
-                                        .event("log")
-                                        .data(data),
-                                );
+                                let ev = Event::default()
+                                    .id(offset.to_string())
+                                    .event("log")
+                                    .data(data);
+                                if tx.send(Ok(ev)).await.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            cursor = end;
+                        }
+                        if cursor > 0 {
+                            if cursor >= buf.len() {
+                                buf.clear();
+                            } else {
+                                buf.drain(..cursor);
                             }
                         }
-                        Ok(())
-                    })
-                    .await;
-                for ev in pending_events {
-                    if tx.send(Ok(ev)).await.is_err() {
-                        return;
                     }
+                    Ok(())
                 }
+                .await;
+
                 if !buf.is_empty() {
                     offset = offset.saturating_add(buf.len() as u64);
                     if offset > skip_before {
@@ -1801,6 +1936,8 @@ mod tests {
                 runner_cmd: None,
                 env: HashMap::new(),
                 auto_warmup: true,
+                standby_count: 0,
+                mem_merge: false,
             }]),
             warmup_states: Arc::new(Mutex::new(HashMap::from([(
                 "p1".to_string(),

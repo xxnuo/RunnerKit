@@ -1,8 +1,12 @@
 use crate::config::{NodeConfig, PoolConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+
+const HOST_PROBE_CACHE_TTL: Duration = Duration::from_millis(500);
+static HOST_RESOURCES_CACHE: OnceLock<Mutex<Option<(Instant, HostResources)>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct HostResources {
@@ -12,6 +16,22 @@ pub struct HostResources {
 }
 
 pub fn probe_host_resources() -> HostResources {
+    let cache = HOST_RESOURCES_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, cached)) = *guard {
+            if ts.elapsed() < HOST_PROBE_CACHE_TTL {
+                return cached;
+            }
+        }
+    }
+    let fresh = probe_host_resources_uncached();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), fresh));
+    }
+    fresh
+}
+
+fn probe_host_resources_uncached() -> HostResources {
     let total_cpus = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(1);
@@ -390,6 +410,8 @@ mod tests {
             runner_cmd: None,
             env: HashMap::new(),
             auto_warmup: false,
+            standby_count: 0,
+            mem_merge: false,
         }
     }
 
@@ -407,6 +429,7 @@ mod tests {
             cache_auth_token_env: None,
             cache_pull_through: true,
             control_addr: None,
+            storage_reclaim_interval_secs: 0,
         };
         let avail = Arc::new(Mutex::new(6000u64));
         let avail_c = avail.clone();

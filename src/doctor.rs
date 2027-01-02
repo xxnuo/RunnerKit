@@ -337,6 +337,7 @@ mod tests {
                 cache_auth_token_env: None,
                 cache_pull_through: true,
                 control_addr: None,
+                storage_reclaim_interval_secs: 0,
             },
             github: GitHubConfig {
                 scope: ScopeMode::Repos,

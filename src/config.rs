@@ -339,6 +339,9 @@ pub struct NodeConfig {
     pub cache_pull_through: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_addr: Option<String>,
+    /// Optional interval in seconds for periodic OSKit sparse storage reclamation (`0` = disabled).
+    #[serde(default)]
+    pub storage_reclaim_interval_secs: u64,
 }
 
 impl NodeConfig {
@@ -395,6 +398,7 @@ impl Default for NodeConfig {
             cache_auth_token_env: None,
             cache_pull_through: true,
             control_addr: None,
+            storage_reclaim_interval_secs: 0,
         }
     }
 }
@@ -530,6 +534,12 @@ pub struct PoolConfig {
     pub env: HashMap<String, String>,
     #[serde(default = "default_true")]
     pub auto_warmup: bool,
+    /// Number of pre-warmed paused OSKit standby VMs to maintain for this pool (`0` = disabled).
+    #[serde(default)]
+    pub standby_count: u32,
+    /// Enable Linux KSM memory deduplication (`io.oskit.mem_merge=true`) for VMs in this pool.
+    #[serde(default)]
+    pub mem_merge: bool,
 }
 
 fn default_pool_cpus() -> u32 {
@@ -814,6 +824,8 @@ impl RunnerKitConfig {
                 runner_cmd: None,
                 env: HashMap::new(),
                 auto_warmup: true,
+                standby_count: 0,
+                mem_merge: false,
             }],
         }
     }
@@ -1213,5 +1225,38 @@ toolchain_volume = "rk-toolchain-ios"
         assert_eq!(cfg.pools[1].oci_platform(), "openharmony/arm64");
         assert_eq!(cfg.pools[2].resolved_platform(), PoolPlatform::Ios);
         assert_eq!(cfg.pools[2].oci_platform(), "ios/simulator");
+        // Defaults remain backward-compatible when omitted in legacy configs.
+        assert_eq!(cfg.node.storage_reclaim_interval_secs, 0);
+        assert_eq!(cfg.pools[0].standby_count, 0);
+        assert!(!cfg.pools[0].mem_merge);
+    }
+
+    #[test]
+    fn parses_oskit_standby_mem_merge_and_storage_reclaim_options() {
+        let raw = r#"
+[node]
+name = "perf-node-01"
+max_vcpus = 16
+max_memory_mib = 32768
+reserve_memory_mib = 2048
+storage_reclaim_interval_secs = 600
+
+[[pools]]
+name = "linux-standby"
+platform = "linux"
+image = "127.0.0.1:5000/oskit/rk-linux-amd64:latest"
+labels = ["self-hosted", "linux", "x64"]
+cpus = 4
+memory_mib = 4096
+toolchain_volume = "rk-toolchain-linux"
+standby_count = 3
+mem_merge = true
+"#;
+        let mut cfg: RunnerKitConfig = toml::from_str(raw).unwrap();
+        cfg.apply_defaults();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.node.storage_reclaim_interval_secs, 600);
+        assert_eq!(cfg.pools[0].standby_count, 3);
+        assert!(cfg.pools[0].mem_merge);
     }
 }

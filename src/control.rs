@@ -14,14 +14,17 @@ use futures_util::stream;
 use oskit_client::{Endpoint, Transport};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::SeekFrom;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, watch, Notify};
 
 const GIB: u64 = 1024 * 1024 * 1024;
+const CONTROL_LOG_READ_BUF: usize = 64 * 1024;
+pub const MAX_CONTROL_LOG_TAIL_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolStatus {
@@ -169,6 +172,8 @@ async fn handle_jobs(State(state): State<ControlState>, Query(q): Query<JobsQuer
 struct LogsQuery {
     #[serde(default)]
     follow: bool,
+    #[serde(default)]
+    tail_bytes: Option<u64>,
 }
 
 async fn handle_logs(
@@ -176,17 +181,22 @@ async fn handle_logs(
     Path(job_id): Path<u64>,
     Query(q): Query<LogsQuery>,
 ) -> Response {
-    // Subscribe BEFORE reading existing file to guarantee zero gap and zero duplication.
+    // Subscribe BEFORE opening existing file to guarantee zero gap and zero duplication.
     let rx = if q.follow {
         state.log_hub.subscribe(job_id)
     } else {
         None
     };
 
+    let tail_limit = q
+        .tail_bytes
+        .unwrap_or(MAX_CONTROL_LOG_TAIL_BYTES)
+        .clamp(1, MAX_CONTROL_LOG_TAIL_BYTES);
+
     let log_path = state.paths.job_log_path(job_id);
-    let initial = match tokio::fs::read(&log_path).await {
-        Ok(bytes) => bytes,
-        Err(_) if rx.is_some() => Vec::new(),
+    let file_opt = match tokio::fs::File::open(&log_path).await {
+        Ok(f) => Some(f),
+        Err(_) if rx.is_some() => None,
         Err(_) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -195,27 +205,44 @@ async fn handle_logs(
                 .into_response();
         }
     };
-    let initial_len = initial.len() as u64;
 
-    let Some(rx) = rx.filter(|_| q.follow) else {
-        let mut resp = Response::new(Body::from(initial));
-        *resp.status_mut() = StatusCode::OK;
-        resp.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=utf-8"),
-        );
-        return resp;
+    let (file_stream_opt, file_len) = match file_opt {
+        Some(mut file) => {
+            let total_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+            let start = total_len.saturating_sub(tail_limit);
+            if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            let remaining = total_len.saturating_sub(start);
+            (Some((file, remaining)), total_len)
+        }
+        None => (None, 0),
     };
 
+    let live_rx = rx.filter(|_| q.follow);
     let s = stream::unfold(
-        (Some(Bytes::from(initial)), Some(rx), initial_len),
-        |(mut init, mut rx_opt, min_offset)| async move {
-            if let Some(bytes) = init.take() {
-                if !bytes.is_empty() {
-                    return Some((
-                        Ok::<Bytes, std::io::Error>(bytes),
-                        (None, rx_opt, min_offset),
-                    ));
+        (file_stream_opt, live_rx, file_len),
+        |(mut file_opt, mut rx_opt, min_offset)| async move {
+            if let Some((mut file, rem)) = file_opt.take() {
+                if rem > 0 {
+                    let to_read = (rem as usize).min(CONTROL_LOG_READ_BUF);
+                    let mut buf = vec![0u8; to_read];
+                    match file.read(&mut buf).await {
+                        Ok(n) if n > 0 => {
+                            buf.truncate(n);
+                            let next_rem = rem.saturating_sub(n as u64);
+                            let next_file = if next_rem > 0 {
+                                Some((file, next_rem))
+                            } else {
+                                None
+                            };
+                            return Some((
+                                Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                                (next_file, rx_opt, min_offset),
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
             }
             let rx = rx_opt.as_mut()?;
@@ -641,14 +668,21 @@ impl ControlClient {
         &self,
         job_id: u64,
         follow: bool,
+        on_chunk: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.stream_logs_with_tail(job_id, follow, None, on_chunk)
+            .await
+    }
+
+    pub async fn stream_logs_with_tail(
+        &self,
+        job_id: u64,
+        follow: bool,
+        tail_bytes: Option<u64>,
         mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
-        let path = format!("/v1/logs/{job_id}?follow={follow}");
-        let mut resp = self.transport.request("GET", &path, &[], None).await?;
-        if !resp.is_success() {
-            return Err(resp.into_api_error().await.into());
-        }
-        let mut buf = [0u8; 8192];
+        let mut resp = self.open_logs_response(job_id, follow, tail_bytes).await?;
+        let mut buf = vec![0u8; CONTROL_LOG_READ_BUF];
         loop {
             let n = resp.body.read(&mut buf).await?;
             if n == 0 {
@@ -657,5 +691,22 @@ impl ControlClient {
             on_chunk(&buf[..n])?;
         }
         Ok(())
+    }
+
+    pub async fn open_logs_response(
+        &self,
+        job_id: u64,
+        follow: bool,
+        tail_bytes: Option<u64>,
+    ) -> Result<oskit_client::transport::HttpResponse> {
+        let path = match tail_bytes {
+            Some(tb) => format!("/v1/logs/{job_id}?follow={follow}&tail_bytes={tb}"),
+            None => format!("/v1/logs/{job_id}?follow={follow}"),
+        };
+        let resp = self.transport.request("GET", &path, &[], None).await?;
+        if !resp.is_success() {
+            return Err(resp.into_api_error().await.into());
+        }
+        Ok(resp)
     }
 }

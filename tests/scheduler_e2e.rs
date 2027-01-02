@@ -383,6 +383,7 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
             cache_auth_token_env: None,
             cache_pull_through: true,
             control_addr: None,
+            storage_reclaim_interval_secs: 0,
         },
         github: GitHubConfig {
             scope: ScopeMode::Repos,
@@ -421,6 +422,8 @@ async fn end_to_end_orphan_reap_budget_gate_no_cooldown_and_control_api() {
             ]),
             env: HashMap::new(),
             auto_warmup: true,
+            standby_count: 0,
+            mem_merge: false,
         }],
     };
 
